@@ -1,0 +1,6 @@
+{
+  "name": "Arena Studio",
+  "description": "Offline-first personal AI operating environment with multi-provider routing (Arena.ai & OpenAI-compatible), persistent cross-conversation memory, project intelligence, document extraction, research center, agents, and Speechify/voice integration.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
