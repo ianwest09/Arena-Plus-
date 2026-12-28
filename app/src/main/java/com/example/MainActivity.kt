@@ -476,7 +476,11 @@ private fun ArenaScaffoldContent(
                 onImportDocumentForProject = { projId -> onImportDoc(projId) },
                 modifier = contentMod
             )
-            ArenaDestination.MEMORY -> MemoryScreen(viewModel = viewModel, modifier = contentMod)
+            ArenaDestination.MEMORY -> MemoryScreen(
+                viewModel = viewModel,
+                syncViewModel = syncViewModel,
+                modifier = contentMod
+            )
             ArenaDestination.LIBRARY -> LibraryScreen(
                 viewModel = viewModel,
                 onImportDocumentRequest = { onImportDoc(null) },

@@ -3,6 +3,7 @@ package com.example.firebase
 import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.data.local.MemoryEntity
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -37,6 +38,21 @@ class FirestoreSyncViewModel(
     private val _lastSyncMessage = MutableStateFlow<String?>(null)
     val lastSyncMessage: StateFlow<String?> = _lastSyncMessage.asStateFlow()
 
+    val cloudMemories: StateFlow<List<CloudMemory>> = repository.observeCloudMemories(currentUserId)
+        .catch { error ->
+            val firestoreError = generateSequence(error) { it.cause }
+                .filterIsInstance<FirebaseFirestoreException>()
+                .firstOrNull()
+            if (firestoreError == null && error is CancellationException) throw error
+            Log.w(TAG, "Error observing Firestore memories", firestoreError ?: error)
+            emit(emptyList())
+        }
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+            initialValue = emptyList()
+        )
+
     val syncState: StateFlow<CloudUiState<CloudSyncCounts>> = combine(
         repository.observeProfile(currentUserId),
         repository.observeCloudProjects(currentUserId),
@@ -68,6 +84,45 @@ class FirestoreSyncViewModel(
     init {
         viewModelScope.launch {
             repository.ensureUserProfile(displayName)
+        }
+    }
+
+    fun cloudDocIdFor(localId: String): String = repository.sanitizeDocId(localId)
+
+    fun syncMemory(memory: MemoryEntity, onMessage: (String) -> Unit = {}) {
+        viewModelScope.launch {
+            val result = repository.upsertCloudMemory(memory)
+            result.onFailure { err ->
+                val msg = "Cloud memory sync failed: ${err.localizedMessage ?: "Permission or network error"}"
+                _lastSyncMessage.value = msg
+                onMessage(msg)
+            }
+        }
+    }
+
+    fun deleteCloudMemory(memoryId: String, onMessage: (String) -> Unit = {}) {
+        viewModelScope.launch {
+            val result = repository.deleteCloudMemory(memoryId)
+            result.onFailure { err ->
+                val msg = "Cloud memory delete failed: ${err.localizedMessage ?: "Permission or network error"}"
+                _lastSyncMessage.value = msg
+                onMessage(msg)
+            }
+        }
+    }
+
+    fun syncMemoriesBidirectional(onMessage: (String) -> Unit = {}) {
+        if (_isSyncing.value) return
+        viewModelScope.launch {
+            _isSyncing.value = true
+            val result = repository.syncMemoriesBidirectional()
+            val msg = result.fold(
+                onSuccess = { it },
+                onFailure = { err -> "Memory sync failed: ${err.localizedMessage ?: "Permission or network error"}" }
+            )
+            _lastSyncMessage.value = msg
+            _isSyncing.value = false
+            onMessage(msg)
         }
     }
 

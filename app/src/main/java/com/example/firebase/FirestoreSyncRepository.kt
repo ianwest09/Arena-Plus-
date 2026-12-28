@@ -51,7 +51,7 @@ class FirestoreSyncRepository(
             ?: throw IllegalStateException("User must be signed in with Google before accessing Firestore.")
     }
 
-    private fun sanitizeDocId(raw: String): String {
+    internal fun sanitizeDocId(raw: String): String {
         val cleaned = raw.replace(Regex("[^a-zA-Z0-9_\\-]"), "_").take(120)
         return cleaned.ifBlank { "doc_${System.currentTimeMillis()}" }
     }
@@ -432,6 +432,136 @@ class FirestoreSyncRepository(
             }
 
             Result.success("Pulled $pulledCount item(s) from Firestore into local Room DB")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.LIST, activePath)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun upsertCloudMemory(memory: MemoryEntity): Result<Unit> {
+        var activePath = "users/${auth.currentUser?.uid ?: "unauthenticated"}"
+        return try {
+            val uid = requireUserId()
+            val docId = sanitizeDocId(memory.id)
+            val ref = db.collection("users").document(uid).collection("memories").document(docId)
+            activePath = ref.path
+
+            val safeCategory = memory.category.takeIf {
+                it in setOf("PERSONAL", "PROFESSIONAL", "PROJECT", "CONVERSATIONAL", "KNOWLEDGE")
+            } ?: "PERSONAL"
+            val safeClassification = memory.classification.takeIf {
+                it in setOf("CONFIRMED_FACT", "PREFERENCE", "TEMPORARY", "PROJECT_DECISION", "UNVERIFIED", "HISTORICAL")
+            } ?: "CONFIRMED_FACT"
+            val safeStatus = memory.status.takeIf {
+                it in setOf("APPROVED", "PENDING_REVIEW", "ARCHIVED")
+            } ?: "APPROVED"
+            val safeProjectId = memory.projectId?.let { sanitizeDocId(it) }?.takeIf { it.isNotBlank() }
+
+            val existingSnap = ref.get().await()
+            if (existingSnap.exists()) {
+                val updateMap = mutableMapOf<String, Any>(
+                    "title" to memory.title.take(160).ifBlank { "Memory" },
+                    "content" to memory.content.take(8000).ifBlank { "-" },
+                    "category" to safeCategory,
+                    "classification" to safeClassification,
+                    "tagsCsv" to memory.tagsCsv.take(300),
+                    "sourceLabel" to memory.sourceLabel.take(200),
+                    "status" to safeStatus,
+                    "version" to memory.version.toLong().coerceIn(1L, 1000L),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+                if (safeProjectId != null) {
+                    updateMap["projectId"] = safeProjectId
+                } else if (existingSnap.contains("projectId")) {
+                    updateMap["projectId"] = FieldValue.delete()
+                }
+                ref.update(updateMap).await()
+            } else {
+                ref.set(
+                    CloudMemory(
+                        userId = uid,
+                        title = memory.title,
+                        content = memory.content,
+                        category = safeCategory,
+                        classification = safeClassification,
+                        tagsCsv = memory.tagsCsv,
+                        projectId = safeProjectId,
+                        sourceLabel = memory.sourceLabel,
+                        status = safeStatus,
+                        version = memory.version.toLong()
+                    ).toCreateMap(uid)
+                ).await()
+            }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, activePath)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun deleteCloudMemory(memoryId: String): Result<Unit> {
+        var activePath = "users/${auth.currentUser?.uid ?: "unauthenticated"}"
+        return try {
+            val uid = requireUserId()
+            val docId = sanitizeDocId(memoryId)
+            val ref = db.collection("users").document(uid).collection("memories").document(docId)
+            activePath = ref.path
+            ref.delete().await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.DELETE, activePath)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun syncMemoriesBidirectional(): Result<String> {
+        var activePath = "users/${auth.currentUser?.uid ?: "unauthenticated"}"
+        return try {
+            val uid = requireUserId()
+            val memCol = db.collection("users").document(uid).collection("memories")
+            activePath = memCol.path
+
+            val localApproved = localDb.memoryDao().getAll().filter { it.status == "APPROVED" }
+            var pushed = 0
+            for (m in localApproved) {
+                upsertCloudMemory(m).getOrThrow()
+                pushed++
+            }
+
+            val cloudMemories = memCol.get().await()
+                .toObjects(CloudMemory::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+            var pulled = 0
+            for (cm in cloudMemories) {
+                if (cm.id.isBlank()) continue
+                val existingLocal = localDb.memoryDao().getById(cm.id)
+                val cloudVersion = cm.version.toInt().coerceAtLeast(1)
+                if (existingLocal == null || cloudVersion >= existingLocal.version) {
+                    localDb.memoryDao().upsert(
+                        MemoryEntity(
+                            id = cm.id,
+                            title = cm.title,
+                            content = cm.content,
+                            category = cm.category,
+                            classification = cm.classification,
+                            tagsCsv = cm.tagsCsv,
+                            projectId = cm.projectId,
+                            sourceLabel = cm.sourceLabel.ifBlank { "Cloud sync" },
+                            status = cm.status,
+                            version = cloudVersion,
+                            createdAt = cm.createdAt?.toDate()?.time ?: existingLocal?.createdAt ?: System.currentTimeMillis(),
+                            lastAccessedAt = cm.updatedAt?.toDate()?.time ?: System.currentTimeMillis()
+                        )
+                    )
+                    pulled++
+                }
+            }
+            Result.success("Synced $pushed local & $pulled cloud memory record(s)")
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {

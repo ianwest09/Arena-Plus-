@@ -10,6 +10,7 @@ import androidx.lifecycle.viewModelScope
 import com.example.ArenaStudioApp
 import com.example.data.local.*
 import com.example.data.preferences.StudioPreferences
+import com.example.domain.ContextPackage
 import com.example.network.ChatPayloadMessage
 import com.example.network.StreamEvent
 import com.example.ui.navigation.ArenaDestination
@@ -1054,6 +1055,22 @@ class ArenaViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch { repo.db.decisionDao().deleteById(id) }
     }
 
+    suspend fun previewProjectContext(projectId: String, sampleQuery: String): ContextPackage {
+        val project = repo.db.projectDao().getById(projectId)
+        val prefs = preferences.value
+        val query = sampleQuery.trim().ifBlank { "project goals documents memories decisions" }
+        return container.memoryEngine.buildContextPackage(
+            userQuery = query,
+            conversationId = _uiState.value.selectedConversationId ?: "",
+            project = project,
+            agent = null,
+            includeGlobalMemories = prefs.includeGlobalMemoriesInContext,
+            includeDocuments = prefs.includeDocumentsInContext,
+            attachedDocIds = _uiState.value.attachedDocIds,
+            isPrivateMode = false
+        )
+    }
+
     // ---- Memory Engine ----
     fun saveMemory(
         existing: MemoryEntity?,
@@ -1062,7 +1079,8 @@ class ArenaViewModel(application: Application) : AndroidViewModel(application) {
         category: String,
         classification: String,
         tagsCsv: String,
-        projectId: String?
+        projectId: String?,
+        onSaved: ((MemoryEntity) -> Unit)? = null
     ) {
         viewModelScope.launch {
             val all = repo.db.memoryDao().getAll()
@@ -1093,13 +1111,16 @@ class ArenaViewModel(application: Application) : AndroidViewModel(application) {
             }
             repo.logActivity("MEMORY", if (existing == null) "Added memory" else "Updated memory v${entity.version}", entity.title, projectId)
             postMessage(if (duplicate != null) "Memory saved (possible overlap with \"${duplicate.title}\")" else "Memory saved")
+            onSaved?.invoke(entity)
         }
     }
 
-    fun approveMemory(mem: MemoryEntity) {
+    fun approveMemory(mem: MemoryEntity, onApproved: ((MemoryEntity) -> Unit)? = null) {
         viewModelScope.launch {
-            repo.db.memoryDao().upsert(mem.copy(status = "APPROVED", lastAccessedAt = System.currentTimeMillis()))
+            val updated = mem.copy(status = "APPROVED", lastAccessedAt = System.currentTimeMillis())
+            repo.db.memoryDao().upsert(updated)
             postMessage("Approved memory: ${mem.title}")
+            onApproved?.invoke(updated)
         }
     }
 
@@ -1142,17 +1163,62 @@ class ArenaViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun createTextDocument(title: String, rawText: String, extension: String = "md", projectId: String? = null) {
+        viewModelScope.launch {
+            val result = container.documentProcessor.createTextDocument(title, rawText, extension, projectId)
+            result.onSuccess { doc ->
+                repo.db.documentDao().upsert(doc)
+                if (projectId != null) {
+                    repo.db.projectDao().getById(projectId)?.let { p ->
+                        repo.addEdge("PROJECT", p.id, p.name, "DOCUMENT", doc.id, doc.title, "contains_doc")
+                    }
+                }
+                repo.logActivity("DOCUMENT", "Created text document", doc.title, projectId)
+                refreshDiagnostics()
+                postMessage("Indexed ${doc.title}")
+            }.onFailure { err ->
+                postMessage("Failed to create document: ${err.message}")
+            }
+        }
+    }
+
+    fun assignDocumentProject(doc: DocumentEntity, projectId: String?) {
+        viewModelScope.launch {
+            val updated = doc.copy(projectId = projectId, lastAccessedAt = System.currentTimeMillis())
+            repo.db.documentDao().upsert(updated)
+            repo.db.knowledgeEdgeDao().deleteEdgesForEntity(doc.id)
+            if (projectId != null) {
+                repo.db.projectDao().getById(projectId)?.let { p ->
+                    repo.addEdge("PROJECT", p.id, p.name, "DOCUMENT", doc.id, doc.title, "contains_doc")
+                }
+                postMessage("Linked \"${doc.title}\" to project")
+            } else {
+                postMessage("Unlinked \"${doc.title}\" from project")
+            }
+        }
+    }
+
+    fun updateDocumentExtractedText(doc: DocumentEntity, updatedText: String) {
+        viewModelScope.launch {
+            val updated = container.documentProcessor.reindexDocument(doc, updatedText)
+            repo.db.documentDao().upsert(updated)
+            repo.logActivity("DOCUMENT", "Re-indexed extracted text", doc.title, doc.projectId)
+            postMessage("Re-indexed \"${doc.title}\"")
+        }
+    }
+
     fun deleteDocument(doc: DocumentEntity) {
         viewModelScope.launch {
             if (doc.localPath.isNotBlank()) runCatching { java.io.File(doc.localPath).delete() }
             repo.db.documentDao().deleteById(doc.id)
             repo.db.knowledgeEdgeDao().deleteEdgesForEntity(doc.id)
+            _uiState.update { it.copy(attachedDocIds = it.attachedDocIds - doc.id) }
             refreshDiagnostics()
             postMessage("Deleted ${doc.title}")
         }
     }
 
-    fun saveDocumentToMemory(doc: DocumentEntity) {
+    fun saveDocumentToMemory(doc: DocumentEntity, onSaved: ((MemoryEntity) -> Unit)? = null) {
         viewModelScope.launch {
             val mem = MemoryEntity(
                 id = "mem_${UUID.randomUUID()}",
@@ -1169,6 +1235,7 @@ class ArenaViewModel(application: Application) : AndroidViewModel(application) {
             repo.db.documentDao().upsert(doc.copy(memorySaved = true))
             repo.addEdge("DOCUMENT", doc.id, doc.title, "MEMORY", mem.id, mem.title, "extracted_to")
             postMessage("Saved document findings to Memory")
+            onSaved?.invoke(mem)
         }
     }
 

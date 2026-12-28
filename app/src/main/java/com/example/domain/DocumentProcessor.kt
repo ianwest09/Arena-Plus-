@@ -66,6 +66,69 @@ class DocumentProcessor(private val context: Context) {
         }
     }
 
+    suspend fun createTextDocument(
+        title: String,
+        rawText: String,
+        extension: String = "md",
+        projectId: String? = null
+    ): Result<DocumentEntity> = withContext(Dispatchers.IO) {
+        try {
+            val cleanTitle = title.trim().ifBlank { "Untitled Note" }
+            val cleanExt = extension.trim().lowercase().ifBlank { "md" }
+            val cleanText = rawText.trim().take(80_000)
+            val docsDir = File(context.filesDir, "documents").apply { mkdirs() }
+            val docId = "doc_${UUID.randomUUID()}"
+            val safeName = cleanTitle.replace(Regex("[^a-zA-Z0-9._-]"), "_").take(64).ifBlank { docId }
+            val targetFile = File(docsDir, "${docId}_$safeName.$cleanExt")
+            targetFile.writeText(cleanText, Charsets.UTF_8)
+
+            val dates = detectDates(cleanText)
+            val tables = extractTables(cleanText, cleanExt)
+            val summary = buildExtractiveSummary(cleanText, cleanTitle, dates, tables)
+            val mime = when (cleanExt) {
+                "csv" -> "text/csv"
+                "json" -> "application/json"
+                "md" -> "text/markdown"
+                else -> "text/plain"
+            }
+
+            Result.success(
+                DocumentEntity(
+                    id = docId,
+                    title = if (cleanTitle.contains('.')) cleanTitle else "$cleanTitle.$cleanExt",
+                    mimeType = mime,
+                    fileExtension = cleanExt,
+                    sourceUri = "local://$docId",
+                    localPath = targetFile.absolutePath,
+                    sizeBytes = targetFile.length(),
+                    extractedText = cleanText,
+                    extractionNote = "Created & indexed directly inside Workspace.",
+                    summary = summary,
+                    detectedDatesCsv = dates.joinToString(", "),
+                    extractedTablesText = tables,
+                    projectId = projectId
+                )
+            )
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    fun reindexDocument(doc: DocumentEntity, updatedText: String): DocumentEntity {
+        val cleanText = updatedText.trim().take(80_000)
+        val dates = detectDates(cleanText)
+        val tables = extractTables(cleanText, doc.fileExtension.lowercase())
+        val summary = buildExtractiveSummary(cleanText, doc.title, dates, tables)
+        return doc.copy(
+            extractedText = cleanText,
+            summary = summary,
+            detectedDatesCsv = dates.joinToString(", "),
+            extractedTablesText = tables,
+            extractionNote = if (cleanText.isNotBlank()) "Extracted text updated & re-indexed locally." else doc.extractionNote,
+            lastAccessedAt = System.currentTimeMillis()
+        )
+    }
+
     private data class ExtractionResult(val text: String, val note: String)
 
     private fun extractContent(file: File, ext: String, mime: String): ExtractionResult {

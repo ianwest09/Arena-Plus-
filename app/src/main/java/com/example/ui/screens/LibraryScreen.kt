@@ -7,8 +7,9 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.NoteAdd
+import androidx.compose.material.icons.automirrored.outlined.VolumeUp
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
@@ -33,25 +34,45 @@ fun LibraryScreen(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+    val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    val preferences by viewModel.preferences.collectAsStateWithLifecycle()
     val documents by viewModel.documents.collectAsStateWithLifecycle()
+    val projects by viewModel.projects.collectAsStateWithLifecycle()
     val prompts by viewModel.promptTemplates.collectAsStateWithLifecycle()
 
     var selectedTab by remember { mutableIntStateOf(0) } // 0=Documents, 1=Prompt Library
     var search by remember { mutableStateOf("") }
-    var viewingDoc by remember { mutableStateOf<DocumentEntity?>(null) }
+    var projectFilter by remember { mutableStateOf("ALL") } // "ALL", "UNASSIGNED", or projectId
+    var viewingDocId by remember { mutableStateOf<String?>(null) }
+    var showCreateTextDoc by remember { mutableStateOf(false) }
     var showPromptEditor by remember { mutableStateOf(false) }
     var editingPrompt by remember { mutableStateOf<PromptTemplateEntity?>(null) }
 
-    val filteredDocs = remember(documents, search) {
-        if (search.isBlank()) documents
-        else documents.filter {
-            it.title.contains(search, true) || it.extractedText.contains(search, true) || it.detectedDatesCsv.contains(search, true)
+    val projectMap = remember(projects) { projects.associateBy { it.id } }
+    val viewingDoc = remember(documents, viewingDocId) {
+        viewingDocId?.let { id -> documents.firstOrNull { it.id == id } }
+    }
+
+    val totalIndexedBytes = remember(documents) { documents.sumOf { it.sizeBytes } }
+    val filteredDocs = remember(documents, search, projectFilter) {
+        documents.filter { doc ->
+            val projectMatch = when (projectFilter) {
+                "ALL" -> true
+                "UNASSIGNED" -> doc.projectId == null
+                else -> doc.projectId == projectFilter
+            }
+            val queryMatch = search.isBlank() ||
+                doc.title.contains(search, true) ||
+                doc.extractedText.contains(search, true) ||
+                doc.detectedDatesCsv.contains(search, true) ||
+                doc.extractedTablesText.contains(search, true)
+            projectMatch && queryMatch
         }
     }
 
     Box(modifier = modifier.fillMaxSize().background(ArenaBackground)) {
         Column(modifier = Modifier.fillMaxSize()) {
-            TabRow(
+            PrimaryTabRow(
                 selectedTabIndex = selectedTab,
                 containerColor = ArenaPrimarySurface,
                 contentColor = ArenaAccent
@@ -67,28 +88,114 @@ fun LibraryScreen(
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     item {
+                        ArenaCard(containerColor = ArenaSecondarySurface) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text("Document Extraction & Context", style = MaterialTheme.typography.titleSmall, color = ArenaTextPrimary)
+                                    Text(
+                                        "${documents.size} indexed • ${formatBytes(totalIndexedBytes)} • ${uiState.attachedDocIds.size} pinned to chat",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = ArenaTextSecondary
+                                    )
+                                }
+                                Switch(
+                                    checked = preferences.includeDocumentsInContext,
+                                    onCheckedChange = { viewModel.setIncludeDocuments(it) },
+                                    modifier = Modifier.testTag("library_auto_context_switch")
+                                )
+                            }
+                            Text(
+                                text = if (preferences.includeDocumentsInContext) {
+                                    "Auto-context ON: matching extracted docs inject into AI prompts automatically."
+                                } else {
+                                    "Auto-context OFF: only explicitly pinned documents are injected."
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (preferences.includeDocumentsInContext) ArenaSuccess else ArenaWarning
+                            )
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                                Button(
+                                    onClick = onImportDocumentRequest,
+                                    colors = ButtonDefaults.buttonColors(containerColor = ArenaAccent, contentColor = ArenaOnAccent),
+                                    modifier = Modifier.weight(1f).testTag("library_upload_btn")
+                                ) {
+                                    Icon(Icons.Rounded.UploadFile, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Upload File")
+                                }
+                                OutlinedButton(
+                                    onClick = { showCreateTextDoc = true },
+                                    modifier = Modifier.weight(1f).testTag("library_paste_btn")
+                                ) {
+                                    Icon(Icons.AutoMirrored.Outlined.NoteAdd, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Paste Note")
+                                }
+                            }
+                        }
+                    }
+                    item {
                         OutlinedTextField(
                             value = search,
                             onValueChange = { search = it },
-                            placeholder = { Text("Search imported documents & extracted text…") },
+                            placeholder = { Text("Search documents, extracted text, dates, tables…") },
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth().testTag("library_search_input"),
                             shape = RoundedCornerShape(8.dp)
                         )
                     }
+                    if (projects.isNotEmpty() || documents.isNotEmpty()) {
+                        item {
+                            Row(
+                                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                FilterChip(
+                                    selected = projectFilter == "ALL",
+                                    onClick = { projectFilter = "ALL" },
+                                    label = { Text("All (${documents.size})") }
+                                )
+                                FilterChip(
+                                    selected = projectFilter == "UNASSIGNED",
+                                    onClick = { projectFilter = "UNASSIGNED" },
+                                    label = { Text("Global (${documents.count { it.projectId == null }})") }
+                                )
+                                projects.forEach { proj ->
+                                    val count = documents.count { it.projectId == proj.id }
+                                    FilterChip(
+                                        selected = projectFilter == proj.id,
+                                        onClick = { projectFilter = proj.id },
+                                        label = { Text("${proj.name} ($count)") }
+                                    )
+                                }
+                            }
+                        }
+                    }
                     if (filteredDocs.isEmpty()) {
                         item {
                             EmptyStatePanel(
                                 icon = Icons.Outlined.Description,
-                                title = "No documents imported",
-                                description = "Import TXT, MD, CSV, DOCX, XLSX, PDF, or images via Android Storage Access Framework. Files are stored locally and indexed for offline search.",
-                                actionLabel = "Import document",
+                                title = "No matching documents",
+                                description = "Upload TXT, MD, CSV, JSON, DOCX, XLSX, PDF, or images via Android Storage Access Framework, or paste structured notes directly.",
+                                actionLabel = "Upload document",
                                 onAction = onImportDocumentRequest
                             )
                         }
                     } else {
                         items(filteredDocs, key = { it.id }) { doc ->
-                            ArenaCard(onClick = { viewingDoc = doc }) {
+                            val isAttached = doc.id in uiState.attachedDocIds
+                            val linkedProject = doc.projectId?.let { projectMap[it]?.name }
+                            val wordCount = doc.extractedText.split(Regex("\\s+")).count { it.isNotBlank() }
+
+                            ArenaCard(
+                                onClick = { viewingDocId = doc.id },
+                                borderColor = if (isAttached) ArenaAccent else ArenaBorder
+                            ) {
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -97,9 +204,16 @@ fun LibraryScreen(
                                     Column(modifier = Modifier.weight(1f)) {
                                         Text(doc.title, style = MaterialTheme.typography.titleSmall, color = ArenaTextPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                         Text(
-                                            "${doc.fileExtension.uppercase()} • ${formatBytes(doc.sizeBytes)} • ${formatTimestamp(doc.createdAt)}",
+                                            buildString {
+                                                append(doc.fileExtension.uppercase())
+                                                append(" • ${formatBytes(doc.sizeBytes)}")
+                                                if (wordCount > 0) append(" • $wordCount words")
+                                                if (linkedProject != null) append(" • $linkedProject")
+                                            },
                                             style = MaterialTheme.typography.labelSmall,
-                                            color = ArenaAccent
+                                            color = ArenaAccent,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
                                         )
                                     }
                                     StatusPill(
@@ -117,8 +231,16 @@ fun LibraryScreen(
                                 Spacer(modifier = Modifier.height(6.dp))
                                 Row(
                                     modifier = Modifier.horizontalScroll(rememberScrollState()),
-                                    verticalAlignment = Alignment.CenterVertically
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
                                 ) {
+                                    FilterChip(
+                                        selected = isAttached,
+                                        onClick = { viewModel.toggleAttachDoc(doc.id) },
+                                        label = { Text(if (isAttached) "In Context ✓" else "+ Context") },
+                                        modifier = Modifier.testTag("doc_context_chip_${doc.id}")
+                                    )
+                                    TextButton(onClick = { viewingDocId = doc.id }) { Text("Inspect", color = ArenaInfo) }
                                     TextButton(onClick = {
                                         viewModel.toggleAttachDoc(doc.id)
                                         viewModel.createNewConversation(
@@ -133,7 +255,7 @@ fun LibraryScreen(
                                     IconButton(onClick = {
                                         viewModel.speakText(doc.extractedText.ifBlank { doc.summary }, doc.title)
                                     }) {
-                                        Icon(Icons.Outlined.VolumeUp, contentDescription = "Read document", tint = ArenaTextSecondary, modifier = Modifier.size(18.dp))
+                                        Icon(Icons.AutoMirrored.Outlined.VolumeUp, contentDescription = "Read document", tint = ArenaTextSecondary, modifier = Modifier.size(18.dp))
                                     }
                                     IconButton(onClick = {
                                         viewModel.shareToSpeechify(doc.extractedText.ifBlank { doc.summary }, doc.title)
@@ -215,37 +337,41 @@ fun LibraryScreen(
     }
 
     viewingDoc?.let { doc ->
-        AlertDialog(
-            onDismissRequest = { viewingDoc = null },
-            containerColor = ArenaPrimarySurface,
-            title = { Text(doc.title, color = ArenaTextPrimary) },
-            text = {
-                Column(
-                    modifier = Modifier.heightIn(max = 380.dp).verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Text(doc.extractionNote, style = MaterialTheme.typography.labelSmall, color = ArenaInfo)
-                    if (doc.detectedDatesCsv.isNotBlank()) {
-                        Text("Detected dates: ${doc.detectedDatesCsv}", style = MaterialTheme.typography.labelSmall, color = ArenaWarning)
-                    }
-                    if (doc.extractedTablesText.isNotBlank()) {
-                        Text("Extracted table preview:", style = MaterialTheme.typography.labelMedium, color = ArenaAccent)
-                        Text(doc.extractedTablesText, style = MaterialTheme.typography.labelSmall, color = ArenaTextPrimary)
-                    }
-                    Text(
-                        doc.extractedText.ifBlank { doc.summary },
-                        style = MaterialTheme.typography.bodySmall,
-                        color = ArenaTextSecondary
-                    )
-                }
+        DocumentExtractionDialog(
+            doc = doc,
+            projects = projects,
+            isAttachedToContext = doc.id in uiState.attachedDocIds,
+            onToggleAttach = { viewModel.toggleAttachDoc(doc.id) },
+            onAssignProject = { projId -> viewModel.assignDocumentProject(doc, projId) },
+            onUpdateExtractedText = { updated -> viewModel.updateDocumentExtractedText(doc, updated) },
+            onSaveToMemory = { viewModel.saveDocumentToMemory(doc) },
+            onAskAi = {
+                if (doc.id !in uiState.attachedDocIds) viewModel.toggleAttachDoc(doc.id)
+                viewModel.createNewConversation(
+                    title = "Doc Q&A: ${doc.title.take(26)}",
+                    projectId = doc.projectId,
+                    initialPrompt = "Summarize the key points, dates, and action items from \"${doc.title}\"."
+                )
+                viewingDocId = null
             },
-            confirmButton = {
-                TextButton(onClick = {
-                    viewModel.shareToSpeechify(doc.extractedText.ifBlank { doc.summary }, doc.title)
-                    viewingDoc = null
-                }) { Text("Speechify", color = ArenaAccent) }
+            onSpeechify = {
+                viewModel.shareToSpeechify(doc.extractedText.ifBlank { doc.summary }, doc.title)
+                viewingDocId = null
             },
-            dismissButton = { TextButton(onClick = { viewingDoc = null }) { Text("Close") } }
+            onNotify = { viewModel.postMessage(it) },
+            onDismiss = { viewingDocId = null }
+        )
+    }
+
+    if (showCreateTextDoc) {
+        CreateTextDocumentDialog(
+            projects = projects,
+            initialProjectId = projectFilter.takeIf { it != "ALL" && it != "UNASSIGNED" },
+            onCreate = { title, body, ext, projId ->
+                viewModel.createTextDocument(title, body, ext, projId)
+                showCreateTextDoc = false
+            },
+            onDismiss = { showCreateTextDoc = false }
         )
     }
 
