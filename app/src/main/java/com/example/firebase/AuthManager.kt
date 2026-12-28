@@ -31,7 +31,7 @@ import androidx.credentials.CredentialManager
 import androidx.credentials.CustomCredential
 import androidx.credentials.GetCredentialRequest
 import androidx.credentials.exceptions.GetCredentialCancellationException
-import com.example.R
+import com.example.BuildConfig
 import com.example.ui.theme.ArenaAccent
 import com.example.ui.theme.ArenaOnAccent
 import com.google.android.libraries.identity.googleid.GetGoogleIdOption
@@ -69,10 +69,8 @@ private tailrec fun Context?.findActivity(): Activity? = when (this) {
     else -> null
 }
 
-private fun Context.googleWebClientId(): String? =
-    runCatching { getString(R.string.default_web_client_id).trim() }
-        .getOrNull()
-        ?.takeIf { it.isNotEmpty() }
+private fun googleWebClientId(): String? =
+    BuildConfig.GOOGLE_WEB_CLIENT_ID.trim().takeIf { it.isNotEmpty() }
 
 fun attemptAutoSignIn(
     context: Context,
@@ -89,7 +87,7 @@ fun attemptAutoSignIn(
         onUnauthenticated()
         return
     }
-    val clientId = context.googleWebClientId() ?: run {
+    val clientId = googleWebClientId() ?: run {
         onUnauthenticated()
         return
     }
@@ -133,8 +131,8 @@ fun onGoogleSignInClicked(
         onAuthError("Unable to launch Google Sign-In without an Activity context")
         return
     }
-    val clientId = context.googleWebClientId() ?: run {
-        onAuthError("Google Sign-In configuration missing: default_web_client_id not found")
+    val clientId = googleWebClientId() ?: run {
+        onAuthError("Google Sign-In configuration missing: GOOGLE_WEB_CLIENT_ID not configured")
         return
     }
     val signInOption = GetSignInWithGoogleOption.Builder(serverClientId = clientId).build()
@@ -238,7 +236,7 @@ fun GoogleSignInButton(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Icon(Icons.Rounded.Login, contentDescription = null, modifier = Modifier.size(20.dp))
+                Icon(Icons.Rounded.Login, contentDescription = null, modifier = Modifier.size(22.dp))
                 Text("Sign in with Google")
             }
         }
