@@ -17,6 +17,8 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.local.ProviderEntity
+import com.example.firebase.CloudUiState
+import com.example.firebase.FirestoreSyncViewModel
 import com.example.ui.ArenaViewModel
 import com.example.ui.components.*
 import com.example.ui.theme.*
@@ -26,7 +28,11 @@ fun SettingsScreen(
     viewModel: ArenaViewModel,
     onExportBackupRequest: (encryptedPassphrase: String?) -> Unit,
     onImportBackupRequest: (passphrase: String?) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    syncViewModel: FirestoreSyncViewModel? = null,
+    signedInDisplayName: String? = null,
+    signedInEmail: String? = null,
+    onSignOutClick: (() -> Unit)? = null
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val isOnline by viewModel.isOnline.collectAsStateWithLifecycle()
@@ -34,6 +40,8 @@ fun SettingsScreen(
     val providers by viewModel.providers.collectAsStateWithLifecycle()
     val queuedMessages by viewModel.queuedMessages.collectAsStateWithLifecycle()
     val localModels by viewModel.localModelCatalog.collectAsStateWithLifecycle()
+    val cloudState by (syncViewModel?.syncState?.collectAsStateWithLifecycle() ?: remember { mutableStateOf(CloudUiState.Loading) })
+    val isSyncing by (syncViewModel?.isSyncing?.collectAsStateWithLifecycle() ?: remember { mutableStateOf(false) })
 
     var editingProvider by remember { mutableStateOf<ProviderEntity?>(null) }
     var showProviderDialog by remember { mutableStateOf(false) }
@@ -46,6 +54,94 @@ fun SettingsScreen(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        if (syncViewModel != null) {
+            item {
+                SectionHeader(
+                    title = "Firebase Cloud Sync",
+                    subtitle = signedInEmail?.takeIf { it.isNotBlank() } ?: "Google account connected"
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                ArenaCard(borderColor = ArenaAccent.copy(alpha = 0.45f)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                signedInDisplayName ?: "Arena Studio Account",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = ArenaTextPrimary
+                            )
+                            Text(
+                                signedInEmail ?: "Authenticated via Google",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = ArenaTextSecondary
+                            )
+                        }
+                        if (onSignOutClick != null) {
+                            OutlinedButton(
+                                onClick = onSignOutClick,
+                                modifier = Modifier.testTag("sign_out_btn"),
+                                colors = ButtonDefaults.outlinedButtonColors(contentColor = ArenaError)
+                            ) {
+                                Text("Sign Out")
+                            }
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(8.dp))
+                    when (val state = cloudState) {
+                        is CloudUiState.Loading -> {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = ArenaAccent)
+                                Text("Connecting to Firestore…", style = MaterialTheme.typography.bodySmall, color = ArenaTextSecondary)
+                            }
+                        }
+                        is CloudUiState.Success -> {
+                            val counts = state.data
+                            Text(
+                                "Cloud workspace: ${counts.projects} project(s) • ${counts.memories} memor(ies) • ${counts.conversations} chat(s)",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = ArenaTextPrimary
+                            )
+                            if (counts.lastSyncNote.isNotBlank()) {
+                                Text(
+                                    "Last sync: ${counts.lastSyncNote}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = ArenaAccent
+                                )
+                            }
+                        }
+                        is CloudUiState.Error -> {
+                            Text(
+                                state.message,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = ArenaError
+                            )
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        Button(
+                            onClick = { syncViewModel.pushToCloud { msg -> viewModel.postMessage(msg) } },
+                            enabled = !isSyncing && isOnline,
+                            modifier = Modifier.weight(1f).testTag("push_to_cloud_btn"),
+                            colors = ButtonDefaults.buttonColors(containerColor = ArenaAccent, contentColor = ArenaOnAccent)
+                        ) {
+                            Text(if (isSyncing) "Syncing…" else "Push to Cloud")
+                        }
+                        OutlinedButton(
+                            onClick = { syncViewModel.pullFromCloud { msg -> viewModel.postMessage(msg) } },
+                            enabled = !isSyncing && isOnline,
+                            modifier = Modifier.weight(1f).testTag("pull_from_cloud_btn")
+                        ) {
+                            Text("Pull to Local")
+                        }
+                    }
+                }
+            }
+        }
+
         // Phase 1 Technical Feasibility Summary
         item {
             ArenaCard(borderColor = ArenaAccent.copy(alpha = 0.4f)) {
@@ -72,7 +168,7 @@ fun SettingsScreen(
             )
         }
         items(providers, key = { it.id }) { p ->
-            val hasKey = p.providerType == "LOCAL_NETWORK" || p.encryptedApiKey.isNotBlank()
+            val hasKey = p.providerType == "LOCAL_NETWORK" || p.providerType == "FIREBASE_AI_LOGIC" || p.encryptedApiKey.isNotBlank()
             ArenaCard(
                 borderColor = if (p.isActive) ArenaAccent else ArenaBorder
             ) {
@@ -108,7 +204,7 @@ fun SettingsScreen(
                         enabled = !uiState.isTestingProvider
                     ) { Text(if (uiState.isTestingProvider) "Testing…" else "Test & fetch models", color = ArenaInfo) }
                     TextButton(onClick = { editingProvider = p; showProviderDialog = true }) { Text("Configure", color = ArenaAccent) }
-                    if (p.id != "prov_arena_api") {
+                    if (p.id != "prov_arena_api" && p.id != "prov_firebase_ai") {
                         IconButton(onClick = { viewModel.deleteProvider(p) }) {
                             Icon(Icons.Outlined.DeleteOutline, contentDescription = "Delete provider", tint = ArenaError, modifier = Modifier.size(18.dp))
                         }

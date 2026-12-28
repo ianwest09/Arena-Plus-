@@ -1,0 +1,107 @@
+{
+  "entities": {
+    "UserWorkspaceProfile": {
+      "title": "UserWorkspaceProfile",
+      "description": "Authenticated user cloud sync metadata for Arena Studio",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Firebase Auth UID of the owner" },
+        "displayName": { "type": "string", "description": "Display name shown in sync status" },
+        "lastSyncNote": { "type": "string", "description": "Human-readable summary of last sync" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp on creation" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp on update" }
+      },
+      "required": ["userId", "displayName", "createdAt", "updatedAt"]
+    },
+    "CloudProject": {
+      "title": "CloudProject",
+      "description": "Synced Arena Studio project with isolated instructions",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Owner UID" },
+        "name": { "type": "string", "description": "Project title" },
+        "description": { "type": "string", "description": "Project summary" },
+        "instructions": { "type": "string", "description": "System prompt instructions for this project" },
+        "category": { "type": "string", "description": "Project domain category" },
+        "colorHex": { "type": "string", "description": "Hex accent color" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp" }
+      },
+      "required": ["userId", "name", "category", "createdAt", "updatedAt"]
+    },
+    "CloudMemory": {
+      "title": "CloudMemory",
+      "description": "Synced persistent cross-conversation memory entry",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Owner UID" },
+        "title": { "type": "string", "description": "Short memory title" },
+        "content": { "type": "string", "description": "Memory body" },
+        "category": { "type": "string", "enum": ["PERSONAL", "PROFESSIONAL", "PROJECT", "CONVERSATIONAL", "KNOWLEDGE"] },
+        "classification": { "type": "string", "enum": ["CONFIRMED_FACT", "PREFERENCE", "TEMPORARY", "PROJECT_DECISION", "UNVERIFIED", "HISTORICAL"] },
+        "tagsCsv": { "type": "string", "description": "Comma-separated tags" },
+        "projectId": { "type": "string", "description": "Optional linked project ID" },
+        "sourceLabel": { "type": "string", "description": "Origin description" },
+        "status": { "type": "string", "enum": ["APPROVED", "PENDING_REVIEW", "ARCHIVED"] },
+        "version": { "type": "integer", "description": "Memory revision number" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp" }
+      },
+      "required": ["userId", "title", "content", "category", "classification", "status", "version", "createdAt", "updatedAt"]
+    },
+    "CloudConversation": {
+      "title": "CloudConversation",
+      "description": "Synced non-private Arena Studio conversation metadata",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Owner UID" },
+        "title": { "type": "string", "description": "Conversation title" },
+        "projectId": { "type": "string", "description": "Optional linked project ID" },
+        "modelId": { "type": "string", "description": "Selected model ID" },
+        "tagsCsv": { "type": "string", "description": "Comma-separated tags" },
+        "pinned": { "type": "boolean", "description": "Pinned flag" },
+        "archived": { "type": "boolean", "description": "Archived flag" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp" }
+      },
+      "required": ["userId", "title", "pinned", "archived", "createdAt", "updatedAt"]
+    },
+    "CloudMessage": {
+      "title": "CloudMessage",
+      "description": "Synced message inside a non-private conversation",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Owner UID" },
+        "role": { "type": "string", "enum": ["user", "assistant", "system"] },
+        "content": { "type": "string", "description": "Message text content" },
+        "modelId": { "type": "string", "description": "Model ID used" },
+        "providerName": { "type": "string", "description": "Provider display name" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp" }
+      },
+      "required": ["userId", "role", "content", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserWorkspaceProfile" },
+      "description": "User workspace sync profile document"
+    },
+    "/users/{userId}/projects/{projectId}": {
+      "schema": { "$ref": "#/entities/CloudProject" },
+      "description": "User-owned Arena Studio projects"
+    },
+    "/users/{userId}/memories/{memoryId}": {
+      "schema": { "$ref": "#/entities/CloudMemory" },
+      "description": "User-owned persistent memories"
+    },
+    "/users/{userId}/conversations/{conversationId}": {
+      "schema": { "$ref": "#/entities/CloudConversation" },
+      "description": "User-owned synced non-private conversations"
+    },
+    "/users/{userId}/conversations/{conversationId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/CloudMessage" },
+      "description": "Messages belonging to a synced user conversation"
+    }
+  }
+}

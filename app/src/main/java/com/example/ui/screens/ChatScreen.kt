@@ -1,8 +1,8 @@
 package com.example.ui.screens
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -11,6 +11,8 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.CallSplit
+import androidx.compose.material.icons.automirrored.outlined.VolumeUp
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material.icons.rounded.*
@@ -27,7 +29,46 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.local.MessageEntity
 import com.example.ui.ArenaViewModel
 import com.example.ui.components.*
+import com.example.ui.navigation.ArenaDestination
 import com.example.ui.theme.*
+import kotlinx.coroutines.launch
+
+internal sealed class ChatFeedEntry {
+    abstract val stableKey: String
+
+    data class Single(val message: MessageEntity) : ChatFeedEntry() {
+        override val stableKey: String get() = message.id
+    }
+
+    data class ArenaGroup(val groupId: String, val contenders: List<MessageEntity>) : ChatFeedEntry() {
+        override val stableKey: String get() = groupId
+    }
+}
+
+internal fun buildChatFeedEntries(messages: List<MessageEntity>, searchQuery: String): List<ChatFeedEntry> {
+    val q = searchQuery.trim().lowercase()
+    val grouped = mutableListOf<ChatFeedEntry>()
+    val seenGroups = mutableSetOf<String>()
+
+    for (msg in messages) {
+        val gid = msg.arenaGroupId
+        if (gid == null) {
+            if (q.isEmpty() || msg.content.lowercase().contains(q) || msg.modelId.lowercase().contains(q)) {
+                grouped.add(ChatFeedEntry.Single(msg))
+            }
+        } else if (seenGroups.add(gid)) {
+            val siblings = messages.filter { it.arenaGroupId == gid }
+                .sortedBy { it.arenaSlotIndex }
+            val matches = q.isEmpty() || siblings.any {
+                it.content.lowercase().contains(q) || it.modelId.lowercase().contains(q)
+            }
+            if (matches && siblings.isNotEmpty()) {
+                grouped.add(ChatFeedEntry.ArenaGroup(gid, siblings))
+            }
+        }
+    }
+    return grouped
+}
 
 @Composable
 fun ChatScreen(
@@ -37,9 +78,11 @@ fun ChatScreen(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val isOnline by viewModel.isOnline.collectAsStateWithLifecycle()
     val conversations by viewModel.conversations.collectAsStateWithLifecycle()
+    val conversationStats by viewModel.conversationStats.collectAsStateWithLifecycle()
     val messages by viewModel.activeMessages.collectAsStateWithLifecycle()
     val providers by viewModel.providers.collectAsStateWithLifecycle()
     val projects by viewModel.projects.collectAsStateWithLifecycle()
@@ -54,8 +97,10 @@ fun ChatScreen(
     val currentProject = projects.firstOrNull { it.id == currentConvo?.projectId }
 
     var inputText by remember { mutableStateOf("") }
+    var showInChatSearch by remember { mutableStateOf(false) }
     var showConversationsDialog by remember { mutableStateOf(false) }
     var showModelDialog by remember { mutableStateOf(false) }
+    var showArenaContendersDialog by remember { mutableStateOf(false) }
     var showInspectorDialog by remember { mutableStateOf(false) }
     var showAttachDialog by remember { mutableStateOf(false) }
     var showRenameDialog by remember { mutableStateOf(false) }
@@ -64,321 +109,525 @@ fun ChatScreen(
     var editingMessage by remember { mutableStateOf<MessageEntity?>(null) }
     var inspectOverrideJson by remember { mutableStateOf<String?>(null) }
 
+    val feedEntries = remember(messages, uiState.inChatSearchQuery) {
+        buildChatFeedEntries(messages, uiState.inChatSearchQuery)
+    }
+
     val listState = rememberLazyListState()
-    LaunchedEffect(messages.size) {
-        if (messages.isNotEmpty()) {
-            listState.animateScrollToItem(messages.lastIndex)
+    val isAtBottom by remember(feedEntries.size) {
+        derivedStateOf {
+            if (feedEntries.isEmpty()) true
+            else {
+                val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+                lastVisible >= feedEntries.lastIndex - 1
+            }
         }
     }
 
-    Column(
+    LaunchedEffect(feedEntries.size, messages.lastOrNull()?.content?.length) {
+        if (feedEntries.isNotEmpty() && isAtBottom && uiState.inChatSearchQuery.isBlank()) {
+            listState.scrollToItem(feedEntries.lastIndex)
+        }
+    }
+
+    BoxWithConstraints(
         modifier = modifier
             .fillMaxSize()
             .background(ArenaBackground)
     ) {
-        // Compact Workspace Header Strip
-        Surface(
-            color = ArenaPrimarySurface,
-            border = BorderStroke(1.dp, ArenaBorder),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
+        val showHistorySidebar = maxWidth >= 840.dp
+
+        Row(modifier = Modifier.fillMaxSize()) {
+            if (showHistorySidebar) {
+                ChatHistorySidebar(
+                    conversations = conversations,
+                    projects = projects,
+                    conversationStats = conversationStats,
+                    selectedConversationId = currentConvo?.id,
+                    onSelectConversation = viewModel::openConversation,
+                    onNewConversation = { viewModel.createNewConversation() },
+                    onTogglePin = viewModel::togglePinConversation,
+                    modifier = Modifier.width(268.dp)
+                )
+            }
+
+            Column(modifier = Modifier.weight(1f).fillMaxHeight()) {
+                // Workspace Header Strip
+                Surface(
+                    color = ArenaPrimarySurface,
+                    border = BorderStroke(1.dp, ArenaBorder),
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    Row(
-                        modifier = Modifier.weight(1f),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        IconButton(onClick = { showConversationsDialog = true }, modifier = Modifier.testTag("chat_history_btn")) {
-                            Icon(Icons.Outlined.Forum, contentDescription = "Conversations", tint = ArenaAccent)
-                        }
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = currentConvo?.title ?: "Arena Studio Chat",
-                                style = MaterialTheme.typography.titleSmall,
-                                color = ArenaTextPrimary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Text(
-                                text = buildString {
-                                    append(currentConvo?.modelId ?: activeProvider?.modelId ?: "No model")
-                                    if (currentProject != null) append(" • ${currentProject.name}")
-                                    if (currentConvo?.isPrivate == true) append(" • PRIVATE")
-                                },
-                                style = MaterialTheme.typography.labelSmall,
-                                color = if (currentConvo?.isPrivate == true) ArenaPurple else ArenaTextSecondary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                    }
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        if (isSpeaking) {
-                            IconButton(onClick = viewModel::stopSpeaking) {
-                                Icon(Icons.Rounded.StopCircle, contentDescription = "Stop reading", tint = ArenaWarning)
-                            }
-                        }
-                        IconButton(onClick = { viewModel.createNewConversation() }, modifier = Modifier.testTag("chat_new_btn")) {
-                            Icon(Icons.Outlined.AddComment, contentDescription = "New chat", tint = ArenaTextPrimary)
-                        }
-                        Box {
-                            IconButton(onClick = { showChatMenu = true }) {
-                                Icon(Icons.Rounded.MoreVert, contentDescription = "Chat options", tint = ArenaTextSecondary)
-                            }
-                            DropdownMenu(expanded = showChatMenu, onDismissRequest = { showChatMenu = false }) {
-                                DropdownMenuItem(
-                                    text = { Text("Provider & Model") },
-                                    leadingIcon = { Icon(Icons.Outlined.Tune, null) },
-                                    onClick = { showChatMenu = false; showModelDialog = true }
-                                )
-                                DropdownMenuItem(
-                                    text = { Text("Context Inspector") },
-                                    leadingIcon = { Icon(Icons.Outlined.Visibility, null) },
-                                    onClick = {
-                                        showChatMenu = false
-                                        inspectOverrideJson = null
-                                        showInspectorDialog = true
+                    Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(
+                                modifier = Modifier.weight(1f),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                if (!showHistorySidebar) {
+                                    IconButton(
+                                        onClick = { showConversationsDialog = true },
+                                        modifier = Modifier.testTag("chat_history_btn")
+                                    ) {
+                                        Icon(Icons.Outlined.Forum, contentDescription = "Message history", tint = ArenaAccent)
                                     }
-                                )
-                                if (currentConvo != null) {
-                                    DropdownMenuItem(
-                                        text = { Text(if (currentConvo.isPrivate) "Disable Private Mode" else "Enable Private Mode") },
-                                        leadingIcon = { Icon(Icons.Outlined.VisibilityOff, null) },
-                                        onClick = { showChatMenu = false; viewModel.togglePrivateConversation(currentConvo.id) }
+                                }
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = currentConvo?.title ?: "Arena Studio Chat",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = ArenaTextPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
                                     )
-                                    DropdownMenuItem(
-                                        text = { Text("Assign to Project") },
-                                        leadingIcon = { Icon(Icons.Outlined.FolderOpen, null) },
-                                        onClick = { showChatMenu = false; showProjectAssignDialog = true }
-                                    )
-                                    DropdownMenuItem(
-                                        text = { Text("Rename Chat") },
-                                        leadingIcon = { Icon(Icons.Outlined.Edit, null) },
-                                        onClick = { showChatMenu = false; showRenameDialog = true }
-                                    )
-                                    DropdownMenuItem(
-                                        text = { Text("Regenerate Last") },
-                                        leadingIcon = { Icon(Icons.Outlined.Refresh, null) },
-                                        onClick = { showChatMenu = false; viewModel.regenerateLastResponse(currentConvo.id) }
-                                    )
-                                    DropdownMenuItem(
-                                        text = { Text("Export Conversation") },
-                                        leadingIcon = { Icon(Icons.Outlined.Share, null) },
-                                        onClick = {
-                                            showChatMenu = false
-                                            val exported = buildString {
-                                                appendLine("# ${currentConvo.title}")
-                                                appendLine()
-                                                messages.forEach { m ->
-                                                    appendLine("### ${m.role.uppercase()} (${m.modelId})")
-                                                    appendLine(m.content)
-                                                    appendLine()
-                                                }
+                                    Text(
+                                        text = buildString {
+                                            if (uiState.isArenaMode) {
+                                                append("Arena (${uiState.arenaContenders.size} models)")
+                                            } else {
+                                                append(currentConvo?.modelId ?: activeProvider?.modelId ?: "No model")
                                             }
-                                            viewModel.shareText(exported, currentConvo.title)
-                                        }
+                                            if (currentProject != null) append(" • ${currentProject.name}")
+                                            if (currentConvo?.isPrivate == true) append(" • PRIVATE")
+                                        },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = when {
+                                            currentConvo?.isPrivate == true -> ArenaPurple
+                                            uiState.isArenaMode -> ArenaAccent
+                                            else -> ArenaTextSecondary
+                                        },
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                 }
                             }
-                        }
-                    }
-                }
-
-                // Quick indicator strip
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    AssistChip(
-                        onClick = { showModelDialog = true },
-                        label = { Text(activeProvider?.name ?: "Provider", style = MaterialTheme.typography.labelSmall) },
-                        leadingIcon = { Icon(Icons.Outlined.Memory, null, modifier = Modifier.size(14.dp)) }
-                    )
-                    AssistChip(
-                        onClick = { inspectOverrideJson = null; showInspectorDialog = true },
-                        label = {
-                            Text(
-                                uiState.lastContextSummary.ifBlank { "Context" },
-                                style = MaterialTheme.typography.labelSmall
-                            )
-                        },
-                        leadingIcon = { Icon(Icons.Outlined.Psychology, null, modifier = Modifier.size(14.dp)) }
-                    )
-                    if (currentConvo?.isPrivate == true) {
-                        StatusPill("Private isolated", ArenaPurple, ArenaPurpleContainer, Icons.Outlined.VisibilityOff)
-                    }
-                    if (!isOnline) {
-                        StatusPill("Offline queue", ArenaWarning, ArenaWarningContainer, Icons.Rounded.WifiOff)
-                    }
-                }
-            }
-        }
-
-        // Pending memory candidate quick bar
-        val latestCandidate = pendingMemories.firstOrNull { it.sourceConversationId == currentConvo?.id }
-        if (latestCandidate != null) {
-            Surface(
-                color = ArenaPurpleContainer.copy(alpha = 0.65f),
-                border = BorderStroke(1.dp, ArenaPurple.copy(alpha = 0.35f)),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Icon(Icons.Outlined.AutoAwesome, null, tint = ArenaPurple, modifier = Modifier.size(16.dp))
-                    Text(
-                        text = "Memory candidate: ${latestCandidate.title}",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = ArenaTextPrimary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f)
-                    )
-                    TextButton(onClick = { viewModel.approveMemory(latestCandidate) }) {
-                        Text("Save", color = ArenaSuccess)
-                    }
-                    TextButton(onClick = { viewModel.deleteMemory(latestCandidate.id) }) {
-                        Text("Skip", color = ArenaTextSecondary)
-                    }
-                }
-            }
-        }
-
-        // Messages list
-        if (messages.isEmpty()) {
-            Box(modifier = Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                EmptyStatePanel(
-                    icon = Icons.Outlined.ChatBubbleOutline,
-                    title = "Independent AI Workspace",
-                    description = "Configure Arena.ai or any OpenAI-compatible endpoint in Settings. Conversations, memories, and document context stay strictly local in SQLite.",
-                    actionLabel = "Provider settings",
-                    onAction = { viewModel.navigateTo(com.example.ui.navigation.ArenaDestination.SETTINGS) }
-                )
-            }
-        } else {
-            LazyColumn(
-                state = listState,
-                modifier = Modifier.weight(1f).fillMaxWidth(),
-                contentPadding = PaddingValues(14.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                items(messages, key = { it.id }) { msg ->
-                    ChatMessageItem(
-                        message = msg,
-                        isOnline = isOnline,
-                        onCopy = {
-                            copyToClipboard(context, "Message", msg.content)
-                            viewModel.postMessage("Copied to clipboard")
-                        },
-                        onSpeak = { viewModel.speakText(msg.content, msg.modelId.ifBlank { "Response" }) },
-                        onSpeechify = { viewModel.shareToSpeechify(msg.content, currentConvo?.title ?: "Arena Studio") },
-                        onShare = { viewModel.shareText(msg.content, currentConvo?.title ?: "Arena Studio") },
-                        onEdit = { editingMessage = msg },
-                        onBranch = { viewModel.branchConversation(msg) },
-                        onInspectContext = {
-                            inspectOverrideJson = msg.contextSnapshotJson
-                            showInspectorDialog = true
-                        },
-                        onSendQueued = { viewModel.sendQueuedMessageNow(msg) },
-                        onNotify = viewModel::postMessage
-                    )
-                }
-            }
-        }
-
-        // Attached docs chips
-        if (uiState.attachedDocIds.isNotEmpty()) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(ArenaPrimarySurface)
-                    .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 12.dp, vertical = 6.dp),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                documents.filter { it.id in uiState.attachedDocIds }.forEach { doc ->
-                    InputChip(
-                        selected = true,
-                        onClick = { viewModel.toggleAttachDoc(doc.id) },
-                        label = { Text(doc.title.take(20), maxLines = 1) },
-                        trailingIcon = { Icon(Icons.Outlined.Close, null, modifier = Modifier.size(14.dp)) }
-                    )
-                }
-            }
-        }
-
-        // Composer Bar
-        Surface(
-            color = ArenaPrimarySurface,
-            border = BorderStroke(1.dp, ArenaBorder),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 6.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.Bottom
-            ) {
-                IconButton(onClick = { showAttachDialog = true }, modifier = Modifier.testTag("chat_attach_btn")) {
-                    Icon(Icons.Outlined.AttachFile, contentDescription = "Attach document", tint = ArenaTextSecondary)
-                }
-                IconButton(
-                    onClick = {
-                        onVoiceInputRequest { spoken ->
-                            inputText = if (inputText.isBlank()) spoken else "$inputText $spoken"
-                        }
-                    },
-                    modifier = Modifier.testTag("chat_voice_btn")
-                ) {
-                    Icon(Icons.Outlined.Mic, contentDescription = "Voice input", tint = ArenaTextSecondary)
-                }
-                OutlinedTextField(
-                    value = inputText,
-                    onValueChange = { inputText = it },
-                    modifier = Modifier
-                        .weight(1f)
-                        .heightIn(max = 128.dp)
-                        .testTag("chat_message_input"),
-                    placeholder = { Text(if (isOnline) "Ask anything…" else "Draft or queue offline…") },
-                    shape = RoundedCornerShape(10.dp),
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedContainerColor = ArenaSecondarySurface,
-                        unfocusedContainerColor = ArenaSecondarySurface,
-                        focusedBorderColor = ArenaAccent,
-                        unfocusedBorderColor = ArenaBorder
-                    )
-                )
-                Spacer(modifier = Modifier.width(4.dp))
-                if (uiState.isGenerating) {
-                    IconButton(onClick = viewModel::stopGeneration, modifier = Modifier.testTag("chat_stop_btn")) {
-                        Icon(Icons.Rounded.Stop, contentDescription = "Stop generation", tint = ArenaError)
-                    }
-                } else {
-                    IconButton(
-                        onClick = {
-                            if (inputText.isNotBlank()) {
-                                val text = inputText
-                                inputText = ""
-                                viewModel.sendUserMessage(text)
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                if (isSpeaking) {
+                                    IconButton(onClick = viewModel::stopSpeaking) {
+                                        Icon(Icons.Rounded.StopCircle, contentDescription = "Stop reading", tint = ArenaWarning)
+                                    }
+                                }
+                                IconButton(
+                                    onClick = {
+                                        showInChatSearch = !showInChatSearch
+                                        if (!showInChatSearch) viewModel.updateInChatSearch("")
+                                    },
+                                    modifier = Modifier.testTag("in_chat_search_toggle")
+                                ) {
+                                    Icon(
+                                        Icons.Outlined.Search,
+                                        contentDescription = "Search conversation messages",
+                                        tint = if (showInChatSearch) ArenaAccent else ArenaTextSecondary
+                                    )
+                                }
+                                IconButton(
+                                    onClick = { viewModel.createNewConversation() },
+                                    modifier = Modifier.testTag("chat_new_btn")
+                                ) {
+                                    Icon(Icons.Outlined.AddComment, contentDescription = "New chat", tint = ArenaTextPrimary)
+                                }
+                                Box {
+                                    IconButton(onClick = { showChatMenu = true }) {
+                                        Icon(Icons.Rounded.MoreVert, contentDescription = "Chat options", tint = ArenaTextSecondary)
+                                    }
+                                    DropdownMenu(expanded = showChatMenu, onDismissRequest = { showChatMenu = false }) {
+                                        DropdownMenuItem(
+                                            text = { Text(if (uiState.isArenaMode) "Switch to Single Model" else "Enable Multi-Model Arena") },
+                                            leadingIcon = { Icon(Icons.Rounded.AutoAwesome, null) },
+                                            onClick = { showChatMenu = false; viewModel.toggleArenaMode() }
+                                        )
+                                        DropdownMenuItem(
+                                            text = { Text("Configure Arena Contenders") },
+                                            leadingIcon = { Icon(Icons.Rounded.ViewColumn, null) },
+                                            onClick = { showChatMenu = false; showArenaContendersDialog = true }
+                                        )
+                                        DropdownMenuItem(
+                                            text = { Text("Single Provider & Model") },
+                                            leadingIcon = { Icon(Icons.Outlined.Tune, null) },
+                                            onClick = { showChatMenu = false; showModelDialog = true }
+                                        )
+                                        DropdownMenuItem(
+                                            text = { Text("Context Inspector") },
+                                            leadingIcon = { Icon(Icons.Outlined.Visibility, null) },
+                                            onClick = {
+                                                showChatMenu = false
+                                                inspectOverrideJson = null
+                                                showInspectorDialog = true
+                                            }
+                                        )
+                                        if (currentConvo != null) {
+                                            DropdownMenuItem(
+                                                text = { Text(if (currentConvo.isPrivate) "Disable Private Mode" else "Enable Private Mode") },
+                                                leadingIcon = { Icon(Icons.Outlined.VisibilityOff, null) },
+                                                onClick = { showChatMenu = false; viewModel.togglePrivateConversation(currentConvo.id) }
+                                            )
+                                            DropdownMenuItem(
+                                                text = { Text("Assign to Project") },
+                                                leadingIcon = { Icon(Icons.Outlined.FolderOpen, null) },
+                                                onClick = { showChatMenu = false; showProjectAssignDialog = true }
+                                            )
+                                            DropdownMenuItem(
+                                                text = { Text("Rename Chat") },
+                                                leadingIcon = { Icon(Icons.Outlined.Edit, null) },
+                                                onClick = { showChatMenu = false; showRenameDialog = true }
+                                            )
+                                            DropdownMenuItem(
+                                                text = { Text("Regenerate Last") },
+                                                leadingIcon = { Icon(Icons.Outlined.Refresh, null) },
+                                                onClick = { showChatMenu = false; viewModel.regenerateLastResponse(currentConvo.id) }
+                                            )
+                                            DropdownMenuItem(
+                                                text = { Text("Export Conversation") },
+                                                leadingIcon = { Icon(Icons.Outlined.Share, null) },
+                                                onClick = {
+                                                    showChatMenu = false
+                                                    val exported = buildString {
+                                                        appendLine("# ${currentConvo.title}")
+                                                        appendLine()
+                                                        messages.forEach { m ->
+                                                            val tag = if (m.arenaVote == "WINNER") " [WINNER]" else ""
+                                                            appendLine("### ${m.role.uppercase()} (${m.modelId})$tag")
+                                                            appendLine(m.content)
+                                                            appendLine()
+                                                        }
+                                                    }
+                                                    viewModel.shareText(exported, currentConvo.title)
+                                                }
+                                            )
+                                        }
+                                    }
+                                }
                             }
-                        },
-                        enabled = inputText.isNotBlank(),
-                        modifier = Modifier.testTag("chat_send_btn")
+                        }
+
+                        // Quick indicator + Arena Mode strip
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            FilterChip(
+                                selected = uiState.isArenaMode,
+                                onClick = { viewModel.toggleArenaMode() },
+                                label = {
+                                    Text(
+                                        text = if (uiState.isArenaMode) "Arena (${uiState.arenaContenders.size})" else "Arena Mode",
+                                        style = MaterialTheme.typography.labelSmall
+                                    )
+                                },
+                                leadingIcon = {
+                                    Icon(
+                                        Icons.Rounded.ViewColumn,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(15.dp)
+                                    )
+                                },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = ArenaAccentContainer,
+                                    selectedLabelColor = ArenaAccent,
+                                    selectedLeadingIconColor = ArenaAccent
+                                ),
+                                modifier = Modifier.testTag("arena_mode_toggle")
+                            )
+                            if (uiState.isArenaMode) {
+                                AssistChip(
+                                    onClick = { showArenaContendersDialog = true },
+                                    label = {
+                                        Text(
+                                            text = uiState.arenaContenders.joinToString(" vs ") { it.modelId.take(18) },
+                                            style = MaterialTheme.typography.labelSmall,
+                                            maxLines = 1
+                                        )
+                                    },
+                                    leadingIcon = { Icon(Icons.Outlined.Tune, null, modifier = Modifier.size(14.dp)) },
+                                    modifier = Modifier.testTag("arena_models_btn")
+                                )
+                            } else {
+                                AssistChip(
+                                    onClick = { showModelDialog = true },
+                                    label = { Text(activeProvider?.name ?: "Provider", style = MaterialTheme.typography.labelSmall) },
+                                    leadingIcon = { Icon(Icons.Outlined.Memory, null, modifier = Modifier.size(14.dp)) }
+                                )
+                            }
+                            AssistChip(
+                                onClick = { inspectOverrideJson = null; showInspectorDialog = true },
+                                label = {
+                                    Text(
+                                        uiState.lastContextSummary.ifBlank { "Context" },
+                                        style = MaterialTheme.typography.labelSmall
+                                    )
+                                },
+                                leadingIcon = { Icon(Icons.Outlined.Psychology, null, modifier = Modifier.size(14.dp)) }
+                            )
+                            if (currentConvo?.isPrivate == true) {
+                                StatusPill("Private isolated", ArenaPurple, ArenaPurpleContainer, Icons.Outlined.VisibilityOff)
+                            }
+                            if (!isOnline) {
+                                StatusPill("Offline queue", ArenaWarning, ArenaWarningContainer, Icons.Rounded.WifiOff)
+                            }
+                        }
+
+                        AnimatedVisibility(visible = showInChatSearch) {
+                            OutlinedTextField(
+                                value = uiState.inChatSearchQuery,
+                                onValueChange = viewModel::updateInChatSearch,
+                                placeholder = { Text("Search messages in this chat…") },
+                                leadingIcon = { Icon(Icons.Outlined.Search, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                                trailingIcon = {
+                                    if (uiState.inChatSearchQuery.isNotEmpty()) {
+                                        IconButton(onClick = { viewModel.updateInChatSearch("") }) {
+                                            Icon(Icons.Outlined.Close, contentDescription = "Clear message search")
+                                        }
+                                    }
+                                },
+                                singleLine = true,
+                                shape = RoundedCornerShape(8.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(top = 6.dp)
+                                    .testTag("in_chat_search_input")
+                            )
+                        }
+                    }
+                }
+
+                // Pending memory candidate quick bar
+                val latestCandidate = pendingMemories.firstOrNull { it.sourceConversationId == currentConvo?.id }
+                if (latestCandidate != null) {
+                    Surface(
+                        color = ArenaPurpleContainer.copy(alpha = 0.65f),
+                        border = BorderStroke(1.dp, ArenaPurple.copy(alpha = 0.35f)),
+                        modifier = Modifier.fillMaxWidth()
                     ) {
-                        Icon(
-                            Icons.AutoMirrored.Rounded.Send,
-                            contentDescription = "Send",
-                            tint = if (inputText.isNotBlank()) ArenaAccent else ArenaTextTertiary
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(Icons.Outlined.AutoAwesome, null, tint = ArenaPurple, modifier = Modifier.size(16.dp))
+                            Text(
+                                text = "Memory candidate: ${latestCandidate.title}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = ArenaTextPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            TextButton(onClick = { viewModel.approveMemory(latestCandidate) }) {
+                                Text("Save", color = ArenaSuccess)
+                            }
+                            TextButton(onClick = { viewModel.deleteMemory(latestCandidate.id) }) {
+                                Text("Skip", color = ArenaTextSecondary)
+                            }
+                        }
+                    }
+                }
+
+                // Message History Feed
+                Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                    if (feedEntries.isEmpty()) {
+                        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                            if (uiState.inChatSearchQuery.isNotBlank()) {
+                                EmptyStatePanel(
+                                    icon = Icons.Outlined.SearchOff,
+                                    title = "No matching messages",
+                                    description = "No messages in this conversation matched \"${uiState.inChatSearchQuery}\".",
+                                    actionLabel = "Clear search",
+                                    onAction = { viewModel.updateInChatSearch("") }
+                                )
+                            } else {
+                                EmptyStatePanel(
+                                    icon = if (uiState.isArenaMode) Icons.Rounded.ViewColumn else Icons.Outlined.ChatBubbleOutline,
+                                    title = if (uiState.isArenaMode) "Multi-Model Arena Ready" else "Arena Studio Workspace",
+                                    description = if (uiState.isArenaMode) {
+                                        "Send one prompt to stream responses from ${uiState.arenaContenders.size} models concurrently with Markdown rendering and side-by-side winner voting."
+                                    } else {
+                                        "Chat with Gemini via Firebase AI Logic or your configured providers. Toggle Arena Mode above to compare models side-by-side."
+                                    },
+                                    actionLabel = if (uiState.isArenaMode) "Pick contenders" else "Try Multi-Model Arena",
+                                    onAction = {
+                                        if (uiState.isArenaMode) showArenaContendersDialog = true
+                                        else viewModel.toggleArenaMode(true)
+                                    }
+                                )
+                            }
+                        }
+                    } else {
+                        LazyColumn(
+                            state = listState,
+                            modifier = Modifier.fillMaxSize(),
+                            contentPadding = PaddingValues(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            items(feedEntries, key = { it.stableKey }) { entry ->
+                                when (entry) {
+                                    is ChatFeedEntry.Single -> {
+                                        val msg = entry.message
+                                        ChatMessageItem(
+                                            message = msg,
+                                            isOnline = isOnline,
+                                            onCopy = {
+                                                copyToClipboard(context, "Message", msg.content)
+                                                viewModel.postMessage("Copied to clipboard")
+                                            },
+                                            onSpeak = { viewModel.speakText(msg.content, msg.modelId.ifBlank { "Response" }) },
+                                            onSpeechify = { viewModel.shareToSpeechify(msg.content, currentConvo?.title ?: "Arena Studio") },
+                                            onShare = { viewModel.shareText(msg.content, currentConvo?.title ?: "Arena Studio") },
+                                            onEdit = { editingMessage = msg },
+                                            onBranch = { viewModel.branchConversation(msg) },
+                                            onInspectContext = {
+                                                inspectOverrideJson = msg.contextSnapshotJson
+                                                showInspectorDialog = true
+                                            },
+                                            onSendQueued = { viewModel.sendQueuedMessageNow(msg) },
+                                            onNotify = viewModel::postMessage
+                                        )
+                                    }
+                                    is ChatFeedEntry.ArenaGroup -> {
+                                        ArenaBattleGroupView(
+                                            contenders = entry.contenders,
+                                            onVoteWinner = viewModel::voteArenaWinner,
+                                            onCopy = { msg ->
+                                                copyToClipboard(context, "Arena Response", msg.content)
+                                                viewModel.postMessage("Copied ${msg.modelId} response")
+                                            },
+                                            onSpeak = { msg -> viewModel.speakText(msg.content, msg.modelId.ifBlank { "Arena" }) },
+                                            onSpeechify = { msg -> viewModel.shareToSpeechify(msg.content, currentConvo?.title ?: "Arena Studio") },
+                                            onShare = { msg -> viewModel.shareText(msg.content, currentConvo?.title ?: "Arena Studio") },
+                                            onBranch = { msg -> viewModel.branchConversation(msg) },
+                                            onInspectContext = { msg ->
+                                                inspectOverrideJson = msg.contextSnapshotJson
+                                                showInspectorDialog = true
+                                            },
+                                            onNotify = viewModel::postMessage
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        if (!isAtBottom) {
+                            SmallFloatingActionButton(
+                                onClick = {
+                                    scope.launch {
+                                        if (feedEntries.isNotEmpty()) {
+                                            listState.animateScrollToItem(feedEntries.lastIndex)
+                                        }
+                                    }
+                                },
+                                containerColor = ArenaElevatedSurface,
+                                contentColor = ArenaAccent,
+                                modifier = Modifier
+                                    .align(Alignment.BottomEnd)
+                                    .padding(14.dp)
+                                    .testTag("jump_to_latest_btn")
+                            ) {
+                                Icon(Icons.Rounded.ArrowDownward, contentDescription = "Jump to latest message")
+                            }
+                        }
+                    }
+                }
+
+                // Attached docs chips
+                if (uiState.attachedDocIds.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(ArenaPrimarySurface)
+                            .horizontalScroll(rememberScrollState())
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        documents.filter { it.id in uiState.attachedDocIds }.forEach { doc ->
+                            InputChip(
+                                selected = true,
+                                onClick = { viewModel.toggleAttachDoc(doc.id) },
+                                label = { Text(doc.title.take(20), maxLines = 1) },
+                                trailingIcon = { Icon(Icons.Outlined.Close, null, modifier = Modifier.size(14.dp)) }
+                            )
+                        }
+                    }
+                }
+
+                // Composer Bar
+                Surface(
+                    color = ArenaPrimarySurface,
+                    border = BorderStroke(1.dp, ArenaBorder),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 6.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.Bottom
+                    ) {
+                        IconButton(onClick = { showAttachDialog = true }, modifier = Modifier.testTag("chat_attach_btn")) {
+                            Icon(Icons.Outlined.AttachFile, contentDescription = "Attach document", tint = ArenaTextSecondary)
+                        }
+                        IconButton(
+                            onClick = {
+                                onVoiceInputRequest { spoken ->
+                                    inputText = if (inputText.isBlank()) spoken else "$inputText $spoken"
+                                }
+                            },
+                            modifier = Modifier.testTag("chat_voice_btn")
+                        ) {
+                            Icon(Icons.Outlined.Mic, contentDescription = "Voice input", tint = ArenaTextSecondary)
+                        }
+                        OutlinedTextField(
+                            value = inputText,
+                            onValueChange = { inputText = it },
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(max = 128.dp)
+                                .testTag("chat_message_input"),
+                            placeholder = {
+                                Text(
+                                    when {
+                                        !isOnline -> "Draft or queue offline…"
+                                        uiState.isArenaMode -> "Ask ${uiState.arenaContenders.size} Arena models…"
+                                        else -> "Ask anything…"
+                                    }
+                                )
+                            },
+                            shape = RoundedCornerShape(10.dp),
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedContainerColor = ArenaSecondarySurface,
+                                unfocusedContainerColor = ArenaSecondarySurface,
+                                focusedBorderColor = ArenaAccent,
+                                unfocusedBorderColor = ArenaBorder
+                            )
                         )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        if (uiState.isGenerating) {
+                            IconButton(onClick = viewModel::stopGeneration, modifier = Modifier.testTag("chat_stop_btn")) {
+                                Icon(Icons.Rounded.Stop, contentDescription = "Stop generation", tint = ArenaError)
+                            }
+                        } else {
+                            IconButton(
+                                onClick = {
+                                    if (inputText.isNotBlank()) {
+                                        val text = inputText
+                                        inputText = ""
+                                        viewModel.sendUserMessage(text)
+                                    }
+                                },
+                                enabled = inputText.isNotBlank(),
+                                modifier = Modifier.testTag("chat_send_btn")
+                            ) {
+                                Icon(
+                                    Icons.AutoMirrored.Rounded.Send,
+                                    contentDescription = "Send",
+                                    tint = if (inputText.isNotBlank()) ArenaAccent else ArenaTextTertiary
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -389,6 +638,7 @@ fun ChatScreen(
         ConversationListDialog(
             conversations = conversations,
             projects = projects,
+            conversationStats = conversationStats,
             selectedConversationId = currentConvo?.id,
             onSelect = viewModel::openConversation,
             onNewChat = { viewModel.createNewConversation() },
@@ -413,6 +663,15 @@ fun ChatScreen(
                 else viewModel.activateProvider(provId)
             },
             onDismiss = { showModelDialog = false }
+        )
+    }
+
+    if (showArenaContendersDialog) {
+        ArenaContendersDialog(
+            providers = providers,
+            selectedContenders = uiState.arenaContenders,
+            onToggleContender = viewModel::toggleArenaContender,
+            onDismiss = { showArenaContendersDialog = false }
         )
     }
 
@@ -548,7 +807,7 @@ private fun ChatMessageItem(
                     else -> ArenaBorder.copy(alpha = 0.8f)
                 }
             ),
-            modifier = Modifier.widthIn(max = 560.dp)
+            modifier = Modifier.widthIn(max = 580.dp)
         ) {
             Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Row(
@@ -586,12 +845,12 @@ private fun ChatMessageItem(
                     Text(message.content, style = MaterialTheme.typography.bodyLarge, color = ArenaTextPrimary)
                 } else {
                     MarkdownBlockView(
-                        text = message.content.ifBlank { if (message.status == "STREAMING") "…" else "" },
+                        text = message.content,
+                        isStreaming = message.status == "STREAMING",
                         onNotify = onNotify
                     )
                 }
 
-                // Actions row (full 48.dp touch targets on IconButtons)
                 Row(
                     modifier = Modifier.horizontalScroll(rememberScrollState()),
                     verticalAlignment = Alignment.CenterVertically
@@ -610,13 +869,13 @@ private fun ChatMessageItem(
                         }
                     } else {
                         IconButton(onClick = onSpeak) {
-                            Icon(Icons.Outlined.VolumeUp, contentDescription = "Read aloud", tint = ArenaTextSecondary, modifier = Modifier.size(16.dp))
+                            Icon(Icons.AutoMirrored.Outlined.VolumeUp, contentDescription = "Read aloud", tint = ArenaTextSecondary, modifier = Modifier.size(16.dp))
                         }
                         IconButton(onClick = onSpeechify) {
                             Icon(Icons.Outlined.RecordVoiceOver, contentDescription = "Share to Speechify", tint = ArenaAccent, modifier = Modifier.size(16.dp))
                         }
                         IconButton(onClick = onBranch) {
-                            Icon(Icons.Outlined.CallSplit, contentDescription = "Branch conversation", tint = ArenaTextSecondary, modifier = Modifier.size(16.dp))
+                            Icon(Icons.AutoMirrored.Outlined.CallSplit, contentDescription = "Branch conversation", tint = ArenaTextSecondary, modifier = Modifier.size(16.dp))
                         }
                         if (message.contextSnapshotJson.isNotBlank()) {
                             IconButton(onClick = onInspectContext) {

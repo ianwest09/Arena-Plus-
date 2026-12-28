@@ -91,6 +91,9 @@ data class MessageEntity(
     val errorMessage: String = "",
     val version: Int = 1,
     val isActive: Boolean = true,
+    val arenaGroupId: String? = null,
+    val arenaSlotIndex: Int = 0,
+    val arenaVote: String = "", // "", "WINNER", "RUNNER_UP"
     val createdAt: Long = System.currentTimeMillis()
 )
 

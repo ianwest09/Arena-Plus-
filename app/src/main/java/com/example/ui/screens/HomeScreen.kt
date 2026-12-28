@@ -13,6 +13,8 @@ import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -24,6 +26,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.local.UniversalSearchResult
+import com.example.firebase.CloudUiState
+import com.example.firebase.FirestoreSyncViewModel
 import com.example.ui.ArenaViewModel
 import com.example.ui.components.*
 import com.example.ui.navigation.ArenaDestination
@@ -33,7 +37,9 @@ import com.example.ui.theme.*
 fun HomeScreen(
     viewModel: ArenaViewModel,
     onImportDocumentRequest: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    syncViewModel: FirestoreSyncViewModel? = null,
+    signedInDisplayName: String? = null
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val isOnline by viewModel.isOnline.collectAsStateWithLifecycle()
@@ -45,10 +51,11 @@ fun HomeScreen(
     val pendingMemories by viewModel.pendingMemories.collectAsStateWithLifecycle()
     val queuedMessages by viewModel.queuedMessages.collectAsStateWithLifecycle()
     val activities by viewModel.activities.collectAsStateWithLifecycle()
+    val cloudState by (syncViewModel?.syncState?.collectAsStateWithLifecycle() ?: remember { mutableStateOf(CloudUiState.Loading) })
 
     val activeProvider = providers.firstOrNull { it.isActive } ?: providers.firstOrNull()
     val hasKey = activeProvider?.let {
-        it.providerType == "LOCAL_NETWORK" || it.encryptedApiKey.isNotBlank()
+        it.providerType == "LOCAL_NETWORK" || it.providerType == "FIREBASE_AI_LOGIC" || it.encryptedApiKey.isNotBlank()
     } ?: false
 
     LazyColumn(
@@ -132,7 +139,11 @@ fun HomeScreen(
                             icon = if (isOnline) Icons.Rounded.Wifi else Icons.Rounded.WifiOff
                         )
                         StatusPill(
-                            label = if (hasKey) "Key ready" else "Key needed",
+                            label = when {
+                                activeProvider?.providerType == "FIREBASE_AI_LOGIC" -> "App Check"
+                                hasKey -> "Key ready"
+                                else -> "Key needed"
+                            },
                             color = if (hasKey) ArenaInfo else ArenaError,
                             backgroundColor = if (hasKey) ArenaInfoContainer else ArenaErrorContainer
                         )
@@ -155,6 +166,41 @@ fun HomeScreen(
                         modifier = Modifier.weight(1f)
                     )
                     Text("Manage →", style = MaterialTheme.typography.labelMedium, color = ArenaAccent)
+                }
+            }
+        }
+
+        if (syncViewModel != null) {
+            item {
+                ArenaCard(
+                    onClick = { viewModel.navigateTo(ArenaDestination.SETTINGS) },
+                    borderColor = ArenaBorder
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.weight(1f)) {
+                            Icon(Icons.Rounded.CloudDone, contentDescription = null, tint = ArenaAccent, modifier = Modifier.size(20.dp))
+                            Column {
+                                Text(
+                                    signedInDisplayName?.let { "Cloud Sync • $it" } ?: "Firebase Cloud Sync",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = ArenaTextPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                val subtitle = when (val st = cloudState) {
+                                    is CloudUiState.Loading -> "Checking Firestore workspace…"
+                                    is CloudUiState.Success -> "${st.data.projects} projects • ${st.data.memories} memories • ${st.data.conversations} chats"
+                                    is CloudUiState.Error -> st.message
+                                }
+                                Text(subtitle, style = MaterialTheme.typography.bodySmall, color = ArenaTextSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                        }
+                        Text("Sync →", style = MaterialTheme.typography.labelMedium, color = ArenaAccent)
+                    }
                 }
             }
         }

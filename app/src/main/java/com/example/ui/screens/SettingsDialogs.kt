@@ -56,23 +56,45 @@ fun ProviderEditorDialog(
             ) {
                 OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("Provider name") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                 Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    listOf("ARENA_API", "OPENAI_COMPATIBLE", "LOCAL_NETWORK").forEach { t ->
-                        FilterChip(selected = type == t, onClick = { type = t }, label = { Text(t) })
+                    listOf("ARENA_API", "OPENAI_COMPATIBLE", "LOCAL_NETWORK", "FIREBASE_AI_LOGIC").forEach { t ->
+                        FilterChip(
+                            selected = type == t,
+                            onClick = {
+                                type = t
+                                if (t == "FIREBASE_AI_LOGIC") {
+                                    if (baseUrl.isBlank() || baseUrl.startsWith("http")) {
+                                        baseUrl = "firebase://ai-logic"
+                                    }
+                                    if (modelId == "arena-auto" || modelId.isBlank()) {
+                                        modelId = "gemini-4-hydrogen"
+                                    }
+                                }
+                            },
+                            label = { Text(t) }
+                        )
                     }
                 }
-                OutlinedTextField(value = baseUrl, onValueChange = { baseUrl = it }, label = { Text("Base URL (OpenAI-compatible)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                OutlinedTextField(
-                    value = apiKey,
-                    onValueChange = { apiKey = it; if (it.isNotBlank()) clearKey = false },
-                    label = { Text(if (existing != null && existing.encryptedApiKey.isNotBlank()) "Replace API Key ($maskedCurrentKey)" else "API Key (encrypted in Keystore)") },
-                    visualTransformation = PasswordVisualTransformation(),
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                if (existing != null && existing.encryptedApiKey.isNotBlank()) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Checkbox(checked = clearKey, onCheckedChange = { clearKey = it; if (it) apiKey = "" })
-                        Text("Remove stored API key", style = MaterialTheme.typography.bodySmall, color = ArenaError)
+                if (type == "FIREBASE_AI_LOGIC") {
+                    Text(
+                        "Authenticated via Firebase App Check — no API key required. Models: gemini-4-hydrogen, gemini-3.5-flash-lite, gemini-3.8-flash.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = ArenaAccent
+                    )
+                } else {
+                    OutlinedTextField(value = baseUrl, onValueChange = { baseUrl = it }, label = { Text("Base URL (OpenAI-compatible)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(
+                        value = apiKey,
+                        onValueChange = { apiKey = it; if (it.isNotBlank()) clearKey = false },
+                        label = { Text(if (existing != null && existing.encryptedApiKey.isNotBlank()) "Replace API Key ($maskedCurrentKey)" else "API Key (encrypted in Keystore)") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    if (existing != null && existing.encryptedApiKey.isNotBlank()) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Checkbox(checked = clearKey, onCheckedChange = { clearKey = it; if (it) apiKey = "" })
+                            Text("Remove stored API key", style = MaterialTheme.typography.bodySmall, color = ArenaError)
+                        }
                     }
                 }
                 OutlinedTextField(value = modelId, onValueChange = { modelId = it }, label = { Text("Model identifier") }, singleLine = true, modifier = Modifier.fillMaxWidth())

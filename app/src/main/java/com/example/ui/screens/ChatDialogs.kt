@@ -12,13 +12,16 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.data.local.*
+import com.example.ui.ArenaContender
 import com.example.ui.components.ArenaCard
+import com.example.ui.components.StatusPill
 import com.example.ui.components.copyToClipboard
+import com.example.ui.components.formatTimestamp
 import com.example.ui.theme.*
-import androidx.compose.ui.platform.LocalContext
 
 @Composable
 fun ContextInspectorDialog(
@@ -70,6 +73,7 @@ fun ContextInspectorDialog(
 fun ConversationListDialog(
     conversations: List<ConversationEntity>,
     projects: List<ProjectEntity>,
+    conversationStats: Map<String, ConversationStatsRow>,
     selectedConversationId: String?,
     onSelect: (String) -> Unit,
     onNewChat: () -> Unit,
@@ -154,10 +158,15 @@ fun ConversationListDialog(
                                             fontWeight = if (convo.isPinned) FontWeight.SemiBold else FontWeight.Medium
                                         )
                                         val projLabel = convo.projectId?.let { projectMap[it]?.name }
+                                        val stats = conversationStats[convo.id]
+                                        val msgCountLabel = stats?.let { "${it.messageCount} msgs" }
+                                        val updatedLabel = formatTimestamp(stats?.lastMessageAt ?: convo.updatedAt)
                                         val meta = listOfNotNull(
                                             if (convo.isPrivate) "Private" else null,
                                             projLabel,
-                                            convo.modelId
+                                            convo.modelId,
+                                            msgCountLabel,
+                                            updatedLabel
                                         ).joinToString(" • ")
                                         if (meta.isNotBlank()) {
                                             Text(meta, style = MaterialTheme.typography.labelSmall, color = ArenaTextSecondary)
@@ -329,5 +338,103 @@ fun AttachDocumentDialog(
             }
         },
         confirmButton = { TextButton(onClick = onDismiss) { Text("Done", color = ArenaAccent) } }
+    )
+}
+
+@Composable
+fun ArenaContendersDialog(
+    providers: List<ProviderEntity>,
+    selectedContenders: List<ArenaContender>,
+    onToggleContender: (ProviderEntity, String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val selectedKeys = remember(selectedContenders) { selectedContenders.map { it.key }.toSet() }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = ArenaPrimarySurface,
+        title = {
+            Column {
+                Text("Arena Contenders (${selectedContenders.size}/3)", color = ArenaTextPrimary)
+                Text(
+                    "Pick 2 to 3 models to stream concurrently side-by-side",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = ArenaTextSecondary
+                )
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .heightIn(max = 420.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                providers.forEach { provider ->
+                    val isReady = provider.providerType == "FIREBASE_AI_LOGIC" ||
+                        provider.providerType == "LOCAL_NETWORK" ||
+                        provider.encryptedApiKey.isNotBlank()
+                    val models = provider.availableModelsCsv
+                        .split(",")
+                        .map { it.trim() }
+                        .filter { it.isNotBlank() }
+                        .ifEmpty { listOf(provider.modelId) }
+
+                    ArenaCard(
+                        containerColor = ArenaSecondarySurface,
+                        borderColor = if (isReady) ArenaBorder else ArenaWarning.copy(alpha = 0.45f)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = provider.name,
+                                style = MaterialTheme.typography.titleSmall,
+                                color = ArenaTextPrimary,
+                                modifier = Modifier.weight(1f)
+                            )
+                            StatusPill(
+                                label = when {
+                                    provider.providerType == "FIREBASE_AI_LOGIC" -> "App Check"
+                                    isReady -> "Ready"
+                                    else -> "No key"
+                                },
+                                color = if (isReady) ArenaSuccess else ArenaWarning,
+                                backgroundColor = if (isReady) ArenaSuccessContainer else ArenaWarningContainer
+                            )
+                        }
+                        Spacer(modifier = Modifier.height(6.dp))
+                        models.take(8).forEach { model ->
+                            val key = "${provider.id}::$model"
+                            val checked = key in selectedKeys
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Checkbox(
+                                    checked = checked,
+                                    onCheckedChange = { onToggleContender(provider, model) }
+                                )
+                                Text(
+                                    text = model,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (checked) ArenaAccent else ArenaTextPrimary
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = onDismiss,
+                colors = ButtonDefaults.buttonColors(containerColor = ArenaAccent, contentColor = ArenaOnAccent)
+            ) {
+                Text("Done")
+            }
+        }
     )
 }

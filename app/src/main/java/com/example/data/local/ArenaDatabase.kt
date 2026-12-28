@@ -4,6 +4,8 @@ import android.content.Context
 import androidx.room.Database
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 
 @Database(
     entities = [
@@ -22,7 +24,7 @@ import androidx.room.RoomDatabase
         KnowledgeEdgeEntity::class,
         LocalModelCatalogEntity::class
     ],
-    version = 1,
+    version = 2,
     exportSchema = false
 )
 abstract class ArenaDatabase : RoomDatabase() {
@@ -45,6 +47,14 @@ abstract class ArenaDatabase : RoomDatabase() {
         @Volatile
         private var INSTANCE: ArenaDatabase? = null
 
+        val MIGRATION_1_2 = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE messages ADD COLUMN arenaGroupId TEXT")
+                db.execSQL("ALTER TABLE messages ADD COLUMN arenaSlotIndex INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE messages ADD COLUMN arenaVote TEXT NOT NULL DEFAULT ''")
+            }
+        }
+
         fun getInstance(context: Context): ArenaDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -52,6 +62,7 @@ abstract class ArenaDatabase : RoomDatabase() {
                     ArenaDatabase::class.java,
                     "arena_studio.db"
                 )
+                    .addMigrations(MIGRATION_1_2)
                     .fallbackToDestructiveMigration(dropAllTables = false)
                     .build()
                     .also { INSTANCE = it }
@@ -76,6 +87,21 @@ object DefaultCatalogSeeds {
             streamingEnabled = true,
             isActive = true,
             lastStatus = "API key required"
+        ),
+        ProviderEntity(
+            id = "prov_firebase_ai",
+            name = "Firebase AI Logic (Gemini)",
+            providerType = "FIREBASE_AI_LOGIC",
+            baseUrl = "firebase://ai-logic",
+            modelId = "gemini-4-hydrogen",
+            availableModelsCsv = "gemini-4-hydrogen,gemini-3.5-flash-lite,gemini-3.8-flash",
+            contextWindow = 1000000,
+            maxOutputTokens = 8192,
+            temperature = 0.7f,
+            topP = 0.95f,
+            streamingEnabled = true,
+            isActive = false,
+            lastStatus = "App Check ready (no key required)"
         ),
         ProviderEntity(
             id = "prov_openrouter",

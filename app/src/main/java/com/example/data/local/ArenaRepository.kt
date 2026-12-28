@@ -42,6 +42,7 @@ class ArenaRepository(
     val promptTemplates: Flow<List<PromptTemplateEntity>> = db.promptTemplateDao().observeAll()
     val knowledgeEdges: Flow<List<KnowledgeEdgeEntity>> = db.knowledgeEdgeDao().observeAll()
     val localModelCatalog: Flow<List<LocalModelCatalogEntity>> = db.localModelCatalogDao().observeAll()
+    val conversationStats: Flow<List<ConversationStatsRow>> = db.messageDao().observeConversationStats()
 
     fun observeMessages(conversationId: String): Flow<List<MessageEntity>> =
         db.messageDao().observeForConversation(conversationId)

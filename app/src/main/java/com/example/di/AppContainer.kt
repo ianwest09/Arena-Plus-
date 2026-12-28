@@ -8,6 +8,7 @@ import com.example.domain.BackupManager
 import com.example.domain.DocumentProcessor
 import com.example.domain.MemoryEngine
 import com.example.domain.SpeechManager
+import com.example.firebase.FirebaseAiLogicService
 import com.example.network.AiProviderService
 import com.example.network.ConnectivityMonitor
 import com.example.network.WebResearchClient
@@ -22,6 +23,7 @@ class AppContainer(context: Context) {
     val preferences = UserPreferencesRepository(appContext)
     val connectivity = ConnectivityMonitor(appContext)
     val aiService = AiProviderService()
+    val firebaseAiService = FirebaseAiLogicService()
     val webResearch = WebResearchClient()
     val memoryEngine = MemoryEngine(database)
     val documentProcessor = DocumentProcessor(appContext)

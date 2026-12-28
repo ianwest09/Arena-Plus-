@@ -77,13 +77,25 @@ interface ConversationDao {
     suspend fun clearPrivateConversations()
 }
 
+data class ConversationStatsRow(
+    val conversationId: String,
+    val messageCount: Int,
+    val lastMessageAt: Long
+)
+
 @Dao
 interface MessageDao {
-    @Query("SELECT * FROM messages WHERE conversationId = :conversationId AND isActive = 1 ORDER BY createdAt ASC")
+    @Query("SELECT * FROM messages WHERE conversationId = :conversationId AND isActive = 1 ORDER BY createdAt ASC, arenaSlotIndex ASC")
     fun observeForConversation(conversationId: String): Flow<List<MessageEntity>>
 
-    @Query("SELECT * FROM messages WHERE conversationId = :conversationId AND isActive = 1 ORDER BY createdAt ASC")
+    @Query("SELECT * FROM messages WHERE conversationId = :conversationId AND isActive = 1 ORDER BY createdAt ASC, arenaSlotIndex ASC")
     suspend fun getForConversation(conversationId: String): List<MessageEntity>
+
+    @Query("SELECT * FROM messages WHERE arenaGroupId = :groupId ORDER BY arenaSlotIndex ASC, createdAt ASC")
+    suspend fun getForArenaGroup(groupId: String): List<MessageEntity>
+
+    @Query("SELECT conversationId, COUNT(*) AS messageCount, MAX(createdAt) AS lastMessageAt FROM messages WHERE isActive = 1 GROUP BY conversationId")
+    fun observeConversationStats(): Flow<List<ConversationStatsRow>>
 
     @Query("SELECT * FROM messages WHERE status = 'QUEUED' ORDER BY createdAt ASC")
     fun observeQueued(): Flow<List<MessageEntity>>

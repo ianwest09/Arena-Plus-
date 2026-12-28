@@ -21,16 +21,29 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.credentials.CredentialManager
+import androidx.lifecycle.ViewModelProvider.AndroidViewModelFactory.Companion.APPLICATION_KEY
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.lifecycle.viewmodel.initializer
+import androidx.lifecycle.viewmodel.viewModelFactory
+import com.example.firebase.FirestoreSyncRepository
+import com.example.firebase.FirestoreSyncViewModel
+import com.example.firebase.authStateFlow
+import com.example.firebase.configureAppCheck
+import com.example.firebase.signOut
 import com.example.ui.ArenaViewModel
 import com.example.ui.components.StatusPill
 import com.example.ui.navigation.ArenaDestination
 import com.example.ui.screens.*
 import com.example.ui.theme.*
+import com.google.firebase.Firebase
+import com.google.firebase.auth.auth
+import com.google.firebase.firestore.FirebaseFirestore
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -39,18 +52,73 @@ import java.util.Locale
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        configureAppCheck(this, intent)
         enableEdgeToEdge()
         setContent {
             ArenaStudioTheme {
-                ArenaStudioRoot()
+                ArenaAuthGate()
             }
+        }
+    }
+}
+
+@Composable
+fun ArenaAuthGate() {
+    val context = LocalContext.current
+    val credentialManager = remember(context) { CredentialManager.create(context) }
+    val authScope = rememberCoroutineScope()
+    val currentUser by Firebase.auth.authStateFlow()
+        .collectAsStateWithLifecycle(initialValue = Firebase.auth.currentUser)
+
+    val user = currentUser
+    if (user == null) {
+        AuthScreen(onAuthSuccess = {})
+    } else {
+        key(user.uid) {
+            val displayName = user.displayName?.takeIf { it.isNotBlank() }
+                ?: user.email?.substringBefore('@')
+                ?: "Arena User"
+            val syncViewModel: FirestoreSyncViewModel = viewModel(
+                key = user.uid,
+                factory = viewModelFactory {
+                    initializer {
+                        val app = checkNotNull(this[APPLICATION_KEY]) {
+                            "APPLICATION_KEY missing from CreationExtras"
+                        }
+                        val databaseId = app.getString(R.string.firestore_database_id)
+                        val firestore = FirebaseFirestore.getInstance(databaseId)
+                        val arenaDb = (app as ArenaStudioApp).container.database
+                        FirestoreSyncViewModel(
+                            repository = FirestoreSyncRepository(firestore, arenaDb),
+                            currentUserId = user.uid,
+                            displayName = displayName
+                        )
+                    }
+                }
+            )
+            val arenaViewModel: ArenaViewModel = viewModel()
+            ArenaStudioRoot(
+                viewModel = arenaViewModel,
+                syncViewModel = syncViewModel,
+                signedInDisplayName = displayName,
+                signedInEmail = user.email,
+                onSignOutClick = {
+                    signOut(credentialManager = credentialManager, scope = authScope)
+                }
+            )
         }
     }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun ArenaStudioRoot(viewModel: ArenaViewModel = viewModel()) {
+fun ArenaStudioRoot(
+    viewModel: ArenaViewModel = viewModel(),
+    syncViewModel: FirestoreSyncViewModel? = null,
+    signedInDisplayName: String? = null,
+    signedInEmail: String? = null,
+    onSignOutClick: (() -> Unit)? = null
+) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val isOnline by viewModel.isOnline.collectAsStateWithLifecycle()
     val pendingMemories by viewModel.pendingMemories.collectAsStateWithLifecycle()
@@ -194,6 +262,10 @@ fun ArenaStudioRoot(viewModel: ArenaViewModel = viewModel()) {
                 }
                 ArenaScaffoldContent(
                     viewModel = viewModel,
+                    syncViewModel = syncViewModel,
+                    signedInDisplayName = signedInDisplayName,
+                    signedInEmail = signedInEmail,
+                    onSignOutClick = onSignOutClick,
                     currentDest = uiState.currentDestination,
                     isOnline = isOnline,
                     queuedCount = queuedMessages.size,
@@ -288,6 +360,10 @@ fun ArenaStudioRoot(viewModel: ArenaViewModel = viewModel()) {
             ) {
                 ArenaScaffoldContent(
                     viewModel = viewModel,
+                    syncViewModel = syncViewModel,
+                    signedInDisplayName = signedInDisplayName,
+                    signedInEmail = signedInEmail,
+                    onSignOutClick = onSignOutClick,
                     currentDest = uiState.currentDestination,
                     isOnline = isOnline,
                     queuedCount = queuedMessages.size,
@@ -308,6 +384,10 @@ fun ArenaStudioRoot(viewModel: ArenaViewModel = viewModel()) {
 @Composable
 private fun ArenaScaffoldContent(
     viewModel: ArenaViewModel,
+    syncViewModel: FirestoreSyncViewModel?,
+    signedInDisplayName: String?,
+    signedInEmail: String?,
+    onSignOutClick: (() -> Unit)?,
     currentDest: ArenaDestination,
     isOnline: Boolean,
     queuedCount: Int,
@@ -380,7 +460,9 @@ private fun ArenaScaffoldContent(
             ArenaDestination.HOME -> HomeScreen(
                 viewModel = viewModel,
                 onImportDocumentRequest = { onImportDoc(null) },
-                modifier = contentMod
+                modifier = contentMod,
+                syncViewModel = syncViewModel,
+                signedInDisplayName = signedInDisplayName
             )
             ArenaDestination.CHAT -> ChatScreen(
                 viewModel = viewModel,
@@ -405,7 +487,11 @@ private fun ArenaScaffoldContent(
                 viewModel = viewModel,
                 onExportBackupRequest = onExportBackup,
                 onImportBackupRequest = onImportBackup,
-                modifier = contentMod
+                modifier = contentMod,
+                syncViewModel = syncViewModel,
+                signedInDisplayName = signedInDisplayName,
+                signedInEmail = signedInEmail,
+                onSignOutClick = onSignOutClick
             )
         }
     }

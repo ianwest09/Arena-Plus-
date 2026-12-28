@@ -15,8 +15,8 @@ import okhttp3.Response
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicReference
 
 data class ChatPayloadMessage(
     val role: String,
@@ -24,6 +24,7 @@ data class ChatPayloadMessage(
 )
 
 sealed class StreamEvent {
+    data object Reset : StreamEvent()
     data class Delta(val text: String) : StreamEvent()
     data class Completed(
         val fullText: String,
@@ -50,7 +51,7 @@ data class ModelsFetchResult(
 class AiProviderService {
 
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
-    private val activeCallRef = AtomicReference<Call?>(null)
+    private val activeCalls = ConcurrentHashMap.newKeySet<Call>()
 
     private val client: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(20, TimeUnit.SECONDS)
@@ -59,7 +60,8 @@ class AiProviderService {
         .build()
 
     fun cancelActiveStream() {
-        activeCallRef.getAndSet(null)?.cancel()
+        activeCalls.toList().forEach { it.cancel() }
+        activeCalls.clear()
     }
 
     private fun normalizeBaseUrl(raw: String): String {
@@ -185,11 +187,11 @@ class AiProviderService {
 
         val startTime = System.currentTimeMillis()
         val call = client.newCall(reqBuilder.build())
-        activeCallRef.set(call)
+        activeCalls.add(call)
 
         call.enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
-                activeCallRef.compareAndSet(call, null)
+                activeCalls.remove(call)
                 if (call.isCanceled()) {
                     trySend(StreamEvent.Failure("Generation stopped by user."))
                 } else {
@@ -210,7 +212,7 @@ class AiProviderService {
                             else -> "HTTP ${resp.code}: $detail"
                         }
                         trySend(StreamEvent.Failure(msg, resp.code, retryAfter))
-                        activeCallRef.compareAndSet(call, null)
+                        activeCalls.remove(call)
                         close()
                         return
                     }
@@ -308,13 +310,13 @@ class AiProviderService {
                         }
                     }
                 }
-                activeCallRef.compareAndSet(call, null)
+                activeCalls.remove(call)
                 close()
             }
         })
 
         awaitClose {
-            activeCallRef.compareAndSet(call, null)
+            activeCalls.remove(call)
             if (!call.isCanceled()) {
                 call.cancel()
             }

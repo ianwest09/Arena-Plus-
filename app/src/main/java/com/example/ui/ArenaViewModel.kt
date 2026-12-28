@@ -15,8 +15,17 @@ import com.example.network.StreamEvent
 import com.example.ui.navigation.ArenaDestination
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import java.util.UUID
+
+data class ArenaContender(
+    val providerId: String,
+    val providerName: String,
+    val modelId: String
+) {
+    val key: String get() = "$providerId::$modelId"
+}
 
 data class DeviceHealth(
     val modelName: String,
@@ -32,6 +41,9 @@ data class ArenaUiState(
     val selectedProjectId: String? = null,
     val attachedDocIds: Set<String> = emptySet(),
     val isGenerating: Boolean = false,
+    val isArenaMode: Boolean = false,
+    val arenaContenders: List<ArenaContender> = emptyList(),
+    val inChatSearchQuery: String = "",
     val isResearching: Boolean = false,
     val isTestingProvider: Boolean = false,
     val providerTestMessage: String = "",
@@ -76,6 +88,9 @@ class ArenaViewModel(application: Application) : AndroidViewModel(application) {
     val promptTemplates = repo.promptTemplates.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
     val knowledgeEdges = repo.knowledgeEdges.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
     val localModelCatalog = repo.localModelCatalog.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    val conversationStats: StateFlow<Map<String, ConversationStatsRow>> = repo.conversationStats
+        .map { rows -> rows.associateBy { it.conversationId } }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
 
     val isSpeaking: StateFlow<Boolean> = speechManager.isSpeaking
     val speakingLabel: StateFlow<String> = speechManager.speakingLabel
@@ -90,7 +105,94 @@ class ArenaViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             repo.ensureDefaultsSeeded()
             refreshDiagnostics()
+            val seededProviders = repo.db.providerDao().getAll()
+            if (_uiState.value.arenaContenders.isEmpty()) {
+                _uiState.update { it.copy(arenaContenders = buildDefaultArenaContenders(seededProviders)) }
+            }
         }
+    }
+
+    private fun buildDefaultArenaContenders(allProviders: List<ProviderEntity>): List<ArenaContender> {
+        val candidates = mutableListOf<ArenaContender>()
+        val readyProviders = allProviders.filter {
+            it.providerType == "FIREBASE_AI_LOGIC" || it.providerType == "LOCAL_NETWORK" || it.encryptedApiKey.isNotBlank()
+        }
+        val pool = if (readyProviders.isNotEmpty()) readyProviders else allProviders
+        for (prov in pool) {
+            val models = prov.availableModelsCsv.split(",")
+                .map { it.trim() }
+                .filter { it.isNotBlank() }
+                .ifEmpty { listOf(prov.modelId) }
+            for (model in models) {
+                val item = ArenaContender(prov.id, prov.name, model)
+                if (candidates.none { it.key == item.key }) {
+                    candidates.add(item)
+                }
+                if (candidates.size >= 2) return candidates
+            }
+        }
+        return candidates
+    }
+
+    fun toggleArenaMode(enabled: Boolean? = null) {
+        viewModelScope.launch {
+            val next = enabled ?: !_uiState.value.isArenaMode
+            val currentContenders = _uiState.value.arenaContenders
+            val updatedContenders = if (next && currentContenders.size < 2) {
+                buildDefaultArenaContenders(repo.db.providerDao().getAll())
+            } else currentContenders
+            _uiState.update {
+                it.copy(
+                    isArenaMode = next,
+                    arenaContenders = updatedContenders
+                )
+            }
+            if (next) {
+                postMessage("Arena Mode ON (${updatedContenders.size} models streaming side-by-side)")
+            }
+        }
+    }
+
+    fun toggleArenaContender(provider: ProviderEntity, modelId: String) {
+        val cleanModel = modelId.trim().ifBlank { provider.modelId }
+        val contender = ArenaContender(provider.id, provider.name, cleanModel)
+        _uiState.update { state ->
+            val existing = state.arenaContenders
+            val already = existing.any { it.key == contender.key }
+            val updated = when {
+                already && existing.size <= 2 -> {
+                    postMessage("Keep at least 2 models selected for Arena comparison")
+                    existing
+                }
+                already -> existing.filterNot { it.key == contender.key }
+                existing.size >= 3 -> {
+                    postMessage("Maximum 3 concurrent Arena models supported")
+                    existing
+                }
+                else -> existing + contender
+            }
+            state.copy(arenaContenders = updated)
+        }
+    }
+
+    fun voteArenaWinner(winnerMessage: MessageEntity) {
+        val groupId = winnerMessage.arenaGroupId ?: return
+        viewModelScope.launch {
+            val siblings = repo.db.messageDao().getForArenaGroup(groupId)
+            val updated = siblings.map { msg ->
+                if (msg.id == winnerMessage.id) {
+                    msg.copy(arenaVote = "WINNER")
+                } else {
+                    msg.copy(arenaVote = "RUNNER_UP")
+                }
+            }
+            repo.db.messageDao().upsertAll(updated)
+            postMessage("Selected ${winnerMessage.modelId.ifBlank { winnerMessage.providerName }} as winner")
+        }
+    }
+
+    fun updateInChatSearch(query: String) {
+        _uiState.update { it.copy(inChatSearchQuery = query) }
     }
 
     fun navigateTo(destination: ArenaDestination) {
@@ -146,7 +248,13 @@ class ArenaViewModel(application: Application) : AndroidViewModel(application) {
 
     // ---- Conversations & Chat ----
     fun openConversation(conversationId: String) {
-        _uiState.update { it.copy(selectedConversationId = conversationId, currentDestination = ArenaDestination.CHAT) }
+        _uiState.update {
+            it.copy(
+                selectedConversationId = conversationId,
+                currentDestination = ArenaDestination.CHAT,
+                inChatSearchQuery = ""
+            )
+        }
         messageObserverJob?.cancel()
         messageObserverJob = viewModelScope.launch {
             repo.observeMessages(conversationId).collect { list ->
@@ -437,6 +545,40 @@ class ArenaViewModel(application: Application) : AndroidViewModel(application) {
         container.aiService.cancelActiveStream()
         streamJob?.cancel()
         _uiState.update { it.copy(isGenerating = false) }
+        viewModelScope.launch {
+            val convId = _uiState.value.selectedConversationId ?: return@launch
+            val streamingMsgs = repo.db.messageDao().getForConversation(convId)
+                .filter { it.status == "STREAMING" }
+            if (streamingMsgs.isNotEmpty()) {
+                repo.db.messageDao().upsertAll(
+                    streamingMsgs.map { msg ->
+                        if (msg.content.isNotBlank()) msg.copy(status = "SENT")
+                        else msg.copy(status = "ERROR", content = "Generation stopped by user.", errorMessage = "Stopped by user")
+                    }
+                )
+            }
+        }
+    }
+
+    private suspend fun buildHistoryPayload(
+        conversationId: String,
+        excludeIds: Set<String>
+    ): List<ChatPayloadMessage> {
+        val raw = repo.db.messageDao().getForConversation(conversationId)
+            .filter { it.id !in excludeIds && (it.role == "user" || it.role == "assistant") && it.status == "SENT" }
+        val collapsed = mutableListOf<MessageEntity>()
+        val seenGroups = mutableSetOf<String>()
+        for (msg in raw) {
+            val gid = msg.arenaGroupId
+            if (gid == null) {
+                collapsed.add(msg)
+            } else if (seenGroups.add(gid)) {
+                val groupMsgs = raw.filter { it.arenaGroupId == gid }
+                val winner = groupMsgs.firstOrNull { it.arenaVote == "WINNER" } ?: groupMsgs.firstOrNull()
+                if (winner != null) collapsed.add(winner)
+            }
+        }
+        return collapsed.takeLast(20).map { ChatPayloadMessage(it.role, it.content) }
     }
 
     private fun executeCompletionForConversation(
@@ -445,6 +587,12 @@ class ArenaViewModel(application: Application) : AndroidViewModel(application) {
         attachedDocIds: Set<String>
     ) {
         streamJob?.cancel()
+        val stateSnapshot = _uiState.value
+        if (stateSnapshot.isArenaMode && stateSnapshot.arenaContenders.size >= 2) {
+            executeArenaCompletion(convo, triggerUserMsg, attachedDocIds, stateSnapshot.arenaContenders)
+            return
+        }
+
         streamJob = viewModelScope.launch {
             val provider = convo.providerId?.let { repo.db.providerDao().getById(it) }
                 ?: repo.db.providerDao().getActive()
@@ -496,30 +644,48 @@ class ArenaViewModel(application: Application) : AndroidViewModel(application) {
             )
             repo.db.messageDao().upsert(assistantMsg)
 
-            val history = repo.db.messageDao().getForConversation(convo.id)
-                .filter { it.id != assistantMsgId && (it.role == "user" || it.role == "assistant") && it.status == "SENT" }
-                .takeLast(20)
-                .map { ChatPayloadMessage(it.role, it.content) }
-
+            val history = buildHistoryPayload(convo.id, setOf(assistantMsgId))
             val payload = listOf(ChatPayloadMessage("system", contextPkg.systemPrompt)) + history
             val apiKey = vault.decryptSecret(provider.encryptedApiKey)
             val streamText = StringBuilder()
 
-            container.aiService.streamChatCompletion(
-                baseUrl = provider.baseUrl,
-                apiKey = apiKey,
-                providerType = provider.providerType,
-                modelId = modelToUse,
-                messages = payload,
-                temperature = provider.temperature,
-                topP = provider.topP,
-                maxOutputTokens = provider.maxOutputTokens,
-                streaming = provider.streamingEnabled
-            ).collect { event ->
+            val streamFlow = if (provider.providerType == "FIREBASE_AI_LOGIC") {
+                container.firebaseAiService.streamChatCompletion(
+                    modelId = modelToUse,
+                    messages = payload,
+                    temperature = provider.temperature,
+                    topP = provider.topP,
+                    maxOutputTokens = provider.maxOutputTokens,
+                    streaming = provider.streamingEnabled
+                )
+            } else {
+                container.aiService.streamChatCompletion(
+                    baseUrl = provider.baseUrl,
+                    apiKey = apiKey,
+                    providerType = provider.providerType,
+                    modelId = modelToUse,
+                    messages = payload,
+                    temperature = provider.temperature,
+                    topP = provider.topP,
+                    maxOutputTokens = provider.maxOutputTokens,
+                    streaming = provider.streamingEnabled
+                )
+            }
+
+            var lastFlushMs = 0L
+            streamFlow.collect { event ->
                 when (event) {
+                    is StreamEvent.Reset -> {
+                        streamText.clear()
+                        repo.db.messageDao().upsert(assistantMsg.copy(content = "", status = "STREAMING"))
+                    }
                     is StreamEvent.Delta -> {
                         streamText.append(event.text)
-                        repo.db.messageDao().upsert(assistantMsg.copy(content = streamText.toString(), status = "STREAMING"))
+                        val now = System.currentTimeMillis()
+                        if (now - lastFlushMs >= 45L) {
+                            lastFlushMs = now
+                            repo.db.messageDao().upsert(assistantMsg.copy(content = streamText.toString(), status = "STREAMING"))
+                        }
                     }
                     is StreamEvent.Completed -> {
                         repo.db.messageDao().upsert(
@@ -566,6 +732,167 @@ class ArenaViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun executeArenaCompletion(
+        convo: ConversationEntity,
+        triggerUserMsg: MessageEntity,
+        attachedDocIds: Set<String>,
+        contenders: List<ArenaContender>
+    ) {
+        streamJob = viewModelScope.launch {
+            val allProviders = repo.db.providerDao().getAll().associateBy { it.id }
+            val resolvedPairs = contenders.mapNotNull { c ->
+                allProviders[c.providerId]?.let { p -> c to p }
+            }
+            if (resolvedPairs.isEmpty()) {
+                postMessage("No valid providers configured for Arena mode.")
+                return@launch
+            }
+
+            val project = convo.projectId?.let { repo.db.projectDao().getById(it) }
+            val agent = convo.agentId?.let { repo.db.agentDao().getById(it) }
+            val prefs = preferences.value
+
+            val contextPkg = container.memoryEngine.buildContextPackage(
+                userQuery = triggerUserMsg.content,
+                conversationId = convo.id,
+                project = project,
+                agent = agent,
+                includeGlobalMemories = prefs.includeGlobalMemoriesInContext,
+                includeDocuments = prefs.includeDocumentsInContext,
+                attachedDocIds = attachedDocIds,
+                isPrivateMode = convo.isPrivate
+            )
+
+            val summary = buildString {
+                append("Arena (${resolvedPairs.size} models)")
+                append(" • ${contextPkg.selectedMemoryTitles.size} mem")
+                append(" • ${contextPkg.selectedDocTitles.size} doc")
+                append(" • ~${contextPkg.estimatedTokens} ctx tok")
+            }
+            _uiState.update {
+                it.copy(
+                    isGenerating = true,
+                    lastContextSnapshotJson = contextPkg.inspectableJson,
+                    lastContextSummary = summary
+                )
+            }
+
+            val arenaGroupId = "arena_${UUID.randomUUID()}"
+            val batchTimestamp = System.currentTimeMillis()
+            val slotMessages = resolvedPairs.mapIndexed { idx, (contender, provider) ->
+                MessageEntity(
+                    id = "msg_${UUID.randomUUID()}",
+                    conversationId = convo.id,
+                    role = "assistant",
+                    content = "",
+                    contextSnapshotJson = contextPkg.inspectableJson,
+                    providerName = provider.name,
+                    modelId = contender.modelId,
+                    status = "STREAMING",
+                    arenaGroupId = arenaGroupId,
+                    arenaSlotIndex = idx,
+                    createdAt = batchTimestamp + idx
+                )
+            }
+            repo.db.messageDao().upsertAll(slotMessages)
+
+            val excludeIds = slotMessages.map { it.id }.toSet()
+            val history = buildHistoryPayload(convo.id, excludeIds)
+            val payload = listOf(ChatPayloadMessage("system", contextPkg.systemPrompt)) + history
+
+            val jobs = resolvedPairs.mapIndexed { idx, (contender, provider) ->
+                val msg = slotMessages[idx]
+                launch {
+                    val apiKey = vault.decryptSecret(provider.encryptedApiKey)
+                    val streamText = StringBuilder()
+                    var lastFlushMs = 0L
+
+                    val streamFlow = if (provider.providerType == "FIREBASE_AI_LOGIC") {
+                        container.firebaseAiService.streamChatCompletion(
+                            modelId = contender.modelId,
+                            messages = payload,
+                            temperature = provider.temperature,
+                            topP = provider.topP,
+                            maxOutputTokens = provider.maxOutputTokens,
+                            streaming = provider.streamingEnabled
+                        )
+                    } else {
+                        container.aiService.streamChatCompletion(
+                            baseUrl = provider.baseUrl,
+                            apiKey = apiKey,
+                            providerType = provider.providerType,
+                            modelId = contender.modelId,
+                            messages = payload,
+                            temperature = provider.temperature,
+                            topP = provider.topP,
+                            maxOutputTokens = provider.maxOutputTokens,
+                            streaming = provider.streamingEnabled
+                        )
+                    }
+
+                    streamFlow.collect { event ->
+                        when (event) {
+                            is StreamEvent.Reset -> {
+                                streamText.clear()
+                                repo.db.messageDao().upsert(msg.copy(content = "", status = "STREAMING"))
+                            }
+                            is StreamEvent.Delta -> {
+                                streamText.append(event.text)
+                                val now = System.currentTimeMillis()
+                                if (now - lastFlushMs >= 50L) {
+                                    lastFlushMs = now
+                                    repo.db.messageDao().upsert(msg.copy(content = streamText.toString(), status = "STREAMING"))
+                                }
+                            }
+                            is StreamEvent.Completed -> {
+                                repo.db.messageDao().upsert(
+                                    msg.copy(
+                                        content = event.fullText,
+                                        modelId = event.resolvedModel,
+                                        inputTokens = event.inputTokens,
+                                        outputTokens = event.outputTokens,
+                                        latencyMs = event.latencyMs,
+                                        status = "SENT"
+                                    )
+                                )
+                                val freshProv = repo.db.providerDao().getById(provider.id) ?: provider
+                                repo.db.providerDao().upsert(
+                                    freshProv.copy(
+                                        lastStatus = "Connected (${event.latencyMs} ms)",
+                                        lastLatencyMs = event.latencyMs,
+                                        totalInputTokens = freshProv.totalInputTokens + event.inputTokens,
+                                        totalOutputTokens = freshProv.totalOutputTokens + event.outputTokens,
+                                        requestCount = freshProv.requestCount + 1,
+                                        updatedAt = System.currentTimeMillis()
+                                    )
+                                )
+                            }
+                            is StreamEvent.Failure -> {
+                                repo.db.messageDao().upsert(
+                                    msg.copy(
+                                        content = if (streamText.isNotEmpty()) streamText.toString() else event.message,
+                                        status = "ERROR",
+                                        errorMessage = event.message
+                                    )
+                                )
+                                val freshProv = repo.db.providerDao().getById(provider.id) ?: provider
+                                repo.db.providerDao().upsert(
+                                    freshProv.copy(
+                                        lastStatus = event.message.take(60),
+                                        errorCount = freshProv.errorCount + 1,
+                                        updatedAt = System.currentTimeMillis()
+                                    )
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            jobs.joinAll()
+            _uiState.update { it.copy(isGenerating = false) }
+        }
+    }
+
     // ---- Providers ----
     fun saveProvider(
         existing: ProviderEntity?,
@@ -600,13 +927,20 @@ class ArenaViewModel(application: Application) : AndroidViewModel(application) {
                 topP = topP.coerceIn(0.05f, 1f),
                 streamingEnabled = streamingEnabled,
                 isActive = setActive || existing?.isActive == true,
-                lastStatus = if (encrypted.isNotBlank() || providerType == "LOCAL_NETWORK") "Configured" else "API key required",
+                lastStatus = when {
+                    providerType == "FIREBASE_AI_LOGIC" -> "App Check ready (no key required)"
+                    encrypted.isNotBlank() || providerType == "LOCAL_NETWORK" -> "Configured"
+                    else -> "API key required"
+                },
                 updatedAt = System.currentTimeMillis()
             )
             repo.db.providerDao().upsert(entity)
             if (setActive) repo.db.providerDao().setActive(id)
             repo.logActivity("PROVIDER", "Saved provider", entity.name)
-            postMessage("Provider \"${entity.name}\" saved (key encrypted via Keystore)")
+            postMessage(
+                if (providerType == "FIREBASE_AI_LOGIC") "Provider \"${entity.name}\" saved (App Check authenticated)"
+                else "Provider \"${entity.name}\" saved (key encrypted via Keystore)"
+            )
         }
     }
 
@@ -627,8 +961,12 @@ class ArenaViewModel(application: Application) : AndroidViewModel(application) {
     fun testProviderConnection(provider: ProviderEntity) {
         viewModelScope.launch {
             _uiState.update { it.copy(isTestingProvider = true, providerTestMessage = "Contacting ${provider.baseUrl}…") }
-            val key = vault.decryptSecret(provider.encryptedApiKey)
-            val result = container.aiService.fetchModels(provider.baseUrl, key, provider.providerType)
+            val result = if (provider.providerType == "FIREBASE_AI_LOGIC") {
+                container.firebaseAiService.testConnection(provider.modelId)
+            } else {
+                val key = vault.decryptSecret(provider.encryptedApiKey)
+                container.aiService.fetchModels(provider.baseUrl, key, provider.providerType)
+            }
             val updatedModels = if (result.models.isNotEmpty()) result.models.joinToString(",") else provider.availableModelsCsv
             repo.db.providerDao().upsert(
                 provider.copy(
