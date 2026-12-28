@@ -126,7 +126,8 @@ fun onGoogleSignInClicked(
     onAuthSuccess: () -> Unit,
     onAuthError: (String) -> Unit,
     scope: CoroutineScope,
-    onAuthCancelled: () -> Unit = {}
+    onAuthCancelled: () -> Unit = {},
+    onAuthCancelReason: (String) -> Unit = {}
 ) {
     val activity = context.findActivity() ?: run {
         onAuthError("Unable to launch Google Sign-In without an Activity context")
@@ -153,6 +154,10 @@ fun onGoogleSignInClicked(
             }
         } catch (e: GetCredentialCancellationException) {
             Log.w(TAG, "Google Sign-In flow cancelled or dismissed: ${e.message}", e)
+            val detail = e.message?.trim().orEmpty()
+            if (detail.isNotEmpty()) {
+                onAuthCancelReason("Google Sign-In did not complete ($detail). If you selected an account, ensure this APK matches the registered signing certificate and retry.")
+            }
             onAuthCancelled()
         } catch (e: CancellationException) {
             throw e
@@ -186,7 +191,8 @@ fun signOut(
 fun GoogleSignInButton(
     onAuthSuccess: () -> Unit,
     onAuthError: (String) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onAuthCancelReason: (String) -> Unit = {}
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -208,7 +214,8 @@ fun GoogleSignInButton(
                     onAuthError(msg)
                 },
                 scope = scope,
-                onAuthCancelled = { isLoading = false }
+                onAuthCancelled = { isLoading = false },
+                onAuthCancelReason = onAuthCancelReason
             )
         },
         enabled = !isLoading,

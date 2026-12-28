@@ -173,6 +173,7 @@ fun AuthScreen(
                         onAuthSuccess()
                     },
                     onAuthError = { msg -> errorMessage = msg },
+                    onAuthCancelReason = { reason -> errorMessage = reason },
                     modifier = Modifier.fillMaxWidth()
                 )
             }
