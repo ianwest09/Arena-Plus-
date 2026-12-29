@@ -21,8 +21,11 @@ android {
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
-    val googleWebClientId = System.getenv("GOOGLE_WEB_CLIENT_ID") ?: ""
-    buildConfigField("String", "GOOGLE_WEB_CLIENT_ID", "\"${googleWebClientId.replace("\\", "\\\\").replace("\"", "\\\"")}\"")
+    val googleWebClientId = project.findProperty("GOOGLE_WEB_CLIENT_ID")?.toString()
+        ?: System.getenv("GOOGLE_WEB_CLIENT_ID")
+        ?: "placeholder_google_web_client_id"
+    val safeClientId = googleWebClientId.ifBlank { "placeholder_google_web_client_id" }
+    buildConfigField("String", "GOOGLE_WEB_CLIENT_ID", "\"${safeClientId.replace("\\", "\\\\").replace("\"", "\\\"")}\"")
   }
 
   // Do not remove or modify these signingConfigs. They are necessary for building, installing,
