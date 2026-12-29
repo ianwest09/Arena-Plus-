@@ -21,6 +21,7 @@ import com.example.firebase.CloudUiState
 import com.example.firebase.FirestoreSyncViewModel
 import com.example.ui.ArenaViewModel
 import com.example.ui.components.*
+import com.example.ui.navigation.ArenaDestination
 import com.example.ui.theme.*
 
 @Composable
@@ -28,6 +29,7 @@ fun SettingsScreen(
     viewModel: ArenaViewModel,
     onExportBackupRequest: (encryptedPassphrase: String?) -> Unit,
     onImportBackupRequest: (passphrase: String?) -> Unit,
+    onOpenTtsSettings: () -> Unit = {},
     modifier: Modifier = Modifier,
     syncViewModel: FirestoreSyncViewModel? = null,
     signedInDisplayName: String? = null,
@@ -42,11 +44,16 @@ fun SettingsScreen(
     val localModels by viewModel.localModelCatalog.collectAsStateWithLifecycle()
     val cloudState by (syncViewModel?.syncState?.collectAsStateWithLifecycle() ?: remember { mutableStateOf(CloudUiState.Loading) })
     val isSyncing by (syncViewModel?.isSyncing?.collectAsStateWithLifecycle() ?: remember { mutableStateOf(false) })
+    val memories by viewModel.memories.collectAsStateWithLifecycle()
+    val documents by viewModel.documents.collectAsStateWithLifecycle()
+    val emptyVaultsFlow = remember { kotlinx.coroutines.flow.MutableStateFlow(emptyList<com.example.firebase.EncryptedVaultManifest>()) }
+    val encryptedVaults by (syncViewModel?.encryptedVaults ?: emptyVaultsFlow).collectAsStateWithLifecycle()
 
     var editingProvider by remember { mutableStateOf<ProviderEntity?>(null) }
     var showProviderDialog by remember { mutableStateOf(false) }
     var showExportPassDialog by remember { mutableStateOf(false) }
     var showImportPassDialog by remember { mutableStateOf(false) }
+    var showCloudVault by remember { mutableStateOf(false) }
     var showClearConfirm by remember { mutableStateOf(false) }
 
     LazyColumn(
@@ -138,6 +145,15 @@ fun SettingsScreen(
                             Text("Pull to Local")
                         }
                     }
+                    Spacer(modifier = Modifier.height(8.dp))
+                    OutlinedButton(
+                        onClick = { showCloudVault = true },
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("settings_encrypted_vault_btn")
+                    ) {
+                        Icon(Icons.Rounded.EnhancedEncryption, contentDescription = null, modifier = Modifier.size(18.dp), tint = ArenaAccent)
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Encrypted Vectors & Doc Index (${encryptedVaults.size})")
+                    }
                 }
             }
         }
@@ -166,6 +182,15 @@ fun SettingsScreen(
                 actionLabel = "+ Add",
                 onAction = { editingProvider = null; showProviderDialog = true }
             )
+            Spacer(modifier = Modifier.height(6.dp))
+            OutlinedButton(
+                onClick = { viewModel.navigateTo(ArenaDestination.ROUTING) },
+                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("settings_open_routing_btn")
+            ) {
+                Icon(Icons.Rounded.AltRoute, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(6.dp))
+                Text("Open Multi-Provider Routing (Gemini / OpenAI / Anthropic)")
+            }
         }
         items(providers, key = { it.id }) { p ->
             val hasKey = p.providerType == "LOCAL_NETWORK" || p.providerType == "FIREBASE_AI_LOGIC" || p.encryptedApiKey.isNotBlank()
@@ -204,7 +229,7 @@ fun SettingsScreen(
                         enabled = !uiState.isTestingProvider
                     ) { Text(if (uiState.isTestingProvider) "Testing…" else "Test & fetch models", color = ArenaInfo) }
                     TextButton(onClick = { editingProvider = p; showProviderDialog = true }) { Text("Configure", color = ArenaAccent) }
-                    if (p.id != "prov_arena_api" && p.id != "prov_firebase_ai") {
+                    if (p.id != "prov_arena_api" && p.id != "prov_firebase_ai" && p.id != "prov_anthropic") {
                         IconButton(onClick = { viewModel.deleteProvider(p) }) {
                             Icon(Icons.Outlined.DeleteOutline, contentDescription = "Delete provider", tint = ArenaError, modifier = Modifier.size(18.dp))
                         }
@@ -282,12 +307,86 @@ fun SettingsScreen(
                 SettingToggleRow("Queue prompts when offline", "Store unsent messages locally until online", prefs.autoQueueWhenOffline, viewModel::setAutoQueueOffline)
                 HorizontalDivider(color = ArenaBorder.copy(alpha = 0.5f))
                 Spacer(modifier = Modifier.height(8.dp))
-                Text("TTS Speech Rate: ${String.format("%.1f", prefs.speechRate)}x", style = MaterialTheme.typography.labelMedium, color = ArenaTextPrimary)
-                Slider(value = prefs.speechRate, onValueChange = viewModel::setSpeechRate, valueRange = 0.6f..1.8f)
+                Text("TTS Speech Rate: ${String.format("%.2f", prefs.speechRate)}x", style = MaterialTheme.typography.labelMedium, color = ArenaTextPrimary)
+                Slider(value = prefs.speechRate.coerceIn(0.5f, 2.5f), onValueChange = viewModel::setSpeechRate, valueRange = 0.5f..2.5f)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = if (prefs.preferredTtsVoiceName.isBlank()) {
+                            "Voice: System default"
+                        } else {
+                            "Voice: ${prefs.preferredTtsVoiceName.substringAfterLast('-').substringAfterLast('#')}"
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = ArenaInfo,
+                        modifier = Modifier.weight(1f)
+                    )
+                    TextButton(
+                        onClick = onOpenTtsSettings,
+                        modifier = Modifier.testTag("settings_choose_tts_voice_btn")
+                    ) {
+                        Icon(Icons.Rounded.RecordVoiceOver, contentDescription = null, modifier = Modifier.size(16.dp), tint = ArenaAccent)
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Choose Voice", color = ArenaAccent)
+                    }
+                }
                 Text(
                     "Speechify app status: ${if (uiState.speechifyInstalled) "Installed (direct intent enabled)" else "Not detected (Android Sharesheet fallback active)"}",
                     style = MaterialTheme.typography.labelSmall,
                     color = if (uiState.speechifyInstalled) ArenaSuccess else ArenaTextSecondary
+                )
+                Spacer(modifier = Modifier.height(10.dp))
+                HorizontalDivider(color = ArenaBorder.copy(alpha = 0.5f))
+                Spacer(modifier = Modifier.height(8.dp))
+                val speechEngines by viewModel.speechEngines.collectAsStateWithLifecycle()
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Voice Dictation (Whisper)", style = MaterialTheme.typography.labelMedium, color = ArenaTextPrimary)
+                    TextButton(onClick = { viewModel.refreshSpeechEngines() }) {
+                        Text("Rescan", color = ArenaInfo)
+                    }
+                }
+                Text(
+                    text = if (uiState.whisperInstalled) {
+                        "Whisper detected on device • Active engine: ${uiState.activeSpeechEngineLabel}"
+                    } else {
+                        "Whisper app not detected yet • Using: ${uiState.activeSpeechEngineLabel}"
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (uiState.whisperInstalled) ArenaSuccess else ArenaTextSecondary
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    FilterChip(
+                        selected = prefs.preferredSpeechEngineKey.isBlank(),
+                        onClick = { viewModel.setPreferredSpeechEngine("") },
+                        label = { Text("Auto (Prefer Whisper)") },
+                        modifier = Modifier.testTag("settings_speech_engine_auto")
+                    )
+                    speechEngines.forEach { engine ->
+                        FilterChip(
+                            selected = prefs.preferredSpeechEngineKey == engine.key,
+                            onClick = { viewModel.setPreferredSpeechEngine(engine.key) },
+                            label = {
+                                Text(if (engine.isWhisper) "★ ${engine.label}" else engine.label)
+                            }
+                        )
+                    }
+                }
+                SettingToggleRow(
+                    "Prefer offline speech / Whisper",
+                    "Passes EXTRA_PREFER_OFFLINE when dictating into chat",
+                    prefs.preferOfflineSpeech,
+                    viewModel::setPreferOfflineSpeech
                 )
             }
         }
@@ -396,6 +495,20 @@ fun SettingsScreen(
                 ) { Text("Delete everything") }
             },
             dismissButton = { TextButton(onClick = { showClearConfirm = false }) { Text("Cancel") } }
+        )
+    }
+
+    if (showCloudVault && syncViewModel != null) {
+        EncryptedCloudVaultDialog(
+            syncViewModel = syncViewModel,
+            isOnline = isOnline,
+            localMemoryCount = memories.size,
+            localDocumentCount = documents.size,
+            initialScope = com.example.domain.VaultExportScope.BOTH,
+            initialTab = if (encryptedVaults.isNotEmpty() && memories.isEmpty() && documents.isEmpty()) 1 else 0,
+            onRestored = { viewModel.refreshAfterVaultRestore() },
+            onPostMessage = { viewModel.postMessage(it) },
+            onDismiss = { showCloudVault = false }
         )
     }
 }

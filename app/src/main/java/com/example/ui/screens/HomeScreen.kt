@@ -118,7 +118,7 @@ fun HomeScreen(
             ArenaCard(
                 containerColor = ArenaPrimarySurface,
                 borderColor = if (hasKey && isOnline) ArenaAccent.copy(alpha = 0.45f) else ArenaBorder,
-                onClick = { viewModel.navigateTo(ArenaDestination.SETTINGS) },
+                onClick = { viewModel.navigateTo(ArenaDestination.ROUTING) },
                 modifier = Modifier.fillMaxWidth().testTag("home_provider_card")
             ) {
                 Row(
@@ -165,7 +165,7 @@ fun HomeScreen(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f)
                     )
-                    Text("Manage →", style = MaterialTheme.typography.labelMedium, color = ArenaAccent)
+                    Text("Routing →", style = MaterialTheme.typography.labelMedium, color = ArenaAccent)
                 }
             }
         }
@@ -216,8 +216,13 @@ fun HomeScreen(
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                     HomeActionTile("Add memory", Icons.Rounded.Psychology, Modifier.weight(1f).testTag("qa_memory")) { viewModel.navigateTo(ArenaDestination.MEMORY) }
-                    HomeActionTile("Import doc", Icons.Rounded.UploadFile, Modifier.weight(1f).testTag("qa_import_doc"), onImportDocumentRequest)
-                    HomeActionTile("Providers", Icons.Rounded.Tune, Modifier.weight(1f).testTag("qa_providers")) { viewModel.navigateTo(ArenaDestination.SETTINGS) }
+                    HomeActionTile("Task Runner", Icons.Rounded.AutoMode, Modifier.weight(1f).testTag("qa_task_runner")) { viewModel.navigateTo(ArenaDestination.TASK_RUNNER) }
+                    HomeActionTile("Routing", Icons.Rounded.AltRoute, Modifier.weight(1f).testTag("qa_providers")) { viewModel.navigateTo(ArenaDestination.ROUTING) }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    HomeActionTile("Usage & Cost", Icons.Rounded.Analytics, Modifier.weight(1f).testTag("qa_usage_cost")) { viewModel.navigateTo(ArenaDestination.USAGE) }
+                    HomeActionTile("Templates", Icons.Rounded.AutoStories, Modifier.weight(1f).testTag("qa_templates")) { viewModel.navigateTo(ArenaDestination.LIBRARY) }
+                    HomeActionTile("Docs", Icons.Rounded.UploadFile, Modifier.weight(1f).testTag("qa_upload_doc")) { onImportDocumentRequest() }
                 }
             }
         }

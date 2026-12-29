@@ -53,7 +53,7 @@ class DocumentProcessor(private val context: Context) {
                 sourceUri = uri.toString(),
                 localPath = targetFile.absolutePath,
                 sizeBytes = actualSize,
-                extractedText = extraction.text.take(80_000),
+                extractedText = extraction.text.take(MAX_EXTRACTED_CHARS),
                 extractionNote = extraction.note,
                 summary = summary,
                 detectedDatesCsv = dates.joinToString(", "),
@@ -75,7 +75,7 @@ class DocumentProcessor(private val context: Context) {
         try {
             val cleanTitle = title.trim().ifBlank { "Untitled Note" }
             val cleanExt = extension.trim().lowercase().ifBlank { "md" }
-            val cleanText = rawText.trim().take(80_000)
+            val cleanText = rawText.trim().take(MAX_EXTRACTED_CHARS)
             val docsDir = File(context.filesDir, "documents").apply { mkdirs() }
             val docId = "doc_${UUID.randomUUID()}"
             val safeName = cleanTitle.replace(Regex("[^a-zA-Z0-9._-]"), "_").take(64).ifBlank { docId }
@@ -102,7 +102,7 @@ class DocumentProcessor(private val context: Context) {
                     localPath = targetFile.absolutePath,
                     sizeBytes = targetFile.length(),
                     extractedText = cleanText,
-                    extractionNote = "Created & indexed directly inside Workspace.",
+                    extractionNote = "Created & indexed offline via SQLite FTS4.",
                     summary = summary,
                     detectedDatesCsv = dates.joinToString(", "),
                     extractedTablesText = tables,
@@ -115,7 +115,7 @@ class DocumentProcessor(private val context: Context) {
     }
 
     fun reindexDocument(doc: DocumentEntity, updatedText: String): DocumentEntity {
-        val cleanText = updatedText.trim().take(80_000)
+        val cleanText = updatedText.trim().take(MAX_EXTRACTED_CHARS)
         val dates = detectDates(cleanText)
         val tables = extractTables(cleanText, doc.fileExtension.lowercase())
         val summary = buildExtractiveSummary(cleanText, doc.title, dates, tables)
@@ -124,7 +124,7 @@ class DocumentProcessor(private val context: Context) {
             summary = summary,
             detectedDatesCsv = dates.joinToString(", "),
             extractedTablesText = tables,
-            extractionNote = if (cleanText.isNotBlank()) "Extracted text updated & re-indexed locally." else doc.extractionNote,
+            extractionNote = if (cleanText.isNotBlank()) "Extracted text updated & re-indexed offline (FTS4)." else doc.extractionNote,
             lastAccessedAt = System.currentTimeMillis()
         )
     }
@@ -135,27 +135,39 @@ class DocumentProcessor(private val context: Context) {
         return when {
             ext in setOf("txt", "md", "markdown", "csv", "tsv", "json", "xml", "log", "kt", "py", "js", "html") ||
                 mime.startsWith("text/") -> {
-                val text = runCatching { file.readText(Charsets.UTF_8) }.getOrDefault("")
-                ExtractionResult(text, "Full plain-text extracted & indexed offline.")
+                val text = readTextWithFallback(file)
+                val label = when (ext) {
+                    "md", "markdown" -> "Markdown"
+                    "txt" -> "TXT"
+                    else -> ext.uppercase().ifBlank { "Text" }
+                }
+                ExtractionResult(text, "Full $label extracted & indexed offline (FTS4).")
             }
             ext == "docx" -> {
                 val text = extractDocxText(file)
-                if (text.isNotBlank()) ExtractionResult(text, "Extracted from DOCX word/document.xml.")
+                if (text.isNotBlank()) ExtractionResult(text, "Extracted from DOCX word/document.xml & indexed offline.")
                 else ExtractionResult("", "DOCX contained no readable text nodes.")
             }
             ext == "xlsx" -> {
                 val text = extractXlsxText(file)
-                if (text.isNotBlank()) ExtractionResult(text, "Extracted shared strings & cells from XLSX archive.")
+                if (text.isNotBlank()) ExtractionResult(text, "Extracted shared strings & cells from XLSX archive & indexed offline.")
                 else ExtractionResult("", "XLSX contained no readable string cells.")
             }
             ext == "pdf" -> {
-                val text = extractPdfTextHeuristic(file)
-                if (text.length >= 40) {
-                    ExtractionResult(text, "Extracted readable PDF text streams (compressed/scanned pages require OCR).")
+                val bytes = runCatching { readBytesCapped(file, MAX_PDF_BYTES) }.getOrDefault(ByteArray(0))
+                val pdfResult = extractPdfTextFromBytesDetailed(bytes)
+                if (pdfResult.text.length >= 20) {
+                    val pageNote = if (pdfResult.estimatedPages > 0) "${pdfResult.estimatedPages} page(s), " else ""
+                    val streamDetail = if (pdfResult.decompressedStreams > 0) {
+                        "Extracted PDF offline ($pageNote${pdfResult.decompressedStreams} stream(s)) — FTS4 & embeddings ready."
+                    } else {
+                        "Extracted readable PDF text offline ($pageNote plain streams) — FTS4 & embeddings ready."
+                    }
+                    ExtractionResult(pdfResult.text, streamDetail)
                 } else {
                     ExtractionResult(
-                        text,
-                        "PDF appears compressed or scanned. File stored locally for reference; use text copy or OCR for full indexing."
+                        pdfResult.text,
+                        "PDF appears scanned or uses unsupported font encoding. File stored locally; use Edit / Paste OCR for full offline search & embeddings."
                     )
                 }
             }
@@ -221,24 +233,370 @@ class DocumentProcessor(private val context: Context) {
         return out.toString().trim().trimEnd('|').trim()
     }
 
-    private fun extractPdfTextHeuristic(file: File): String {
+    private fun readTextWithFallback(file: File): String {
         return runCatching {
-            val bytes = file.readBytes().take(500_000).toByteArray()
-            val latin = String(bytes, Charsets.ISO_8859_1)
-            val sb = StringBuilder()
-            val tjRegex = Regex("\\(([^()]{3,160})\\)\\s*Tj")
-            tjRegex.findAll(latin).forEach { match ->
-                val chunk = match.groupValues[1]
-                    .replace("\\n", "\n")
-                    .replace("\\(", "(")
-                    .replace("\\)", ")")
-                    .trim()
-                if (chunk.any { it.isLetterOrDigit() }) {
-                    sb.append(chunk).append(' ')
+            val bytes = readBytesCapped(file, MAX_TEXT_FILE_BYTES)
+            decodeTextBytes(bytes)
+        }.getOrDefault("")
+    }
+
+    internal fun decodeTextBytes(bytes: ByteArray): String {
+        if (bytes.isEmpty()) return ""
+        return when {
+            bytes.size >= 3 && bytes[0] == 0xEF.toByte() && bytes[1] == 0xBB.toByte() && bytes[2] == 0xBF.toByte() ->
+                String(bytes, 3, bytes.size - 3, Charsets.UTF_8)
+            bytes.size >= 2 && bytes[0] == 0xFF.toByte() && bytes[1] == 0xFE.toByte() ->
+                String(bytes, 2, bytes.size - 2, Charsets.UTF_16LE)
+            bytes.size >= 2 && bytes[0] == 0xFE.toByte() && bytes[1] == 0xFF.toByte() ->
+                String(bytes, 2, bytes.size - 2, Charsets.UTF_16BE)
+            else -> {
+                val utf8 = String(bytes, Charsets.UTF_8)
+                val replacementCount = utf8.count { it == '\uFFFD' }
+                if (replacementCount > 0 && replacementCount * 20 > utf8.length) {
+                    String(bytes, Charsets.ISO_8859_1)
+                } else {
+                    utf8
                 }
             }
-            sb.toString().replace(Regex("\\s+"), " ").trim()
-        }.getOrDefault("")
+        }
+    }
+
+    private fun readBytesCapped(file: File, maxBytes: Int): ByteArray {
+        val out = ByteArrayOutputStream()
+        file.inputStream().buffered().use { input ->
+            val buf = ByteArray(8192)
+            var remaining = maxBytes
+            while (remaining > 0) {
+                val read = input.read(buf, 0, minOf(buf.size, remaining))
+                if (read <= 0) break
+                out.write(buf, 0, read)
+                remaining -= read
+            }
+        }
+        return out.toByteArray()
+    }
+
+    internal data class PdfExtractionResult(
+        val text: String,
+        val decompressedStreams: Int,
+        val estimatedPages: Int = 0
+    )
+
+    internal fun extractPdfTextFromBytes(bytes: ByteArray): String =
+        extractPdfTextFromBytesDetailed(bytes).text
+
+    internal fun extractPdfTextFromBytesDetailed(bytes: ByteArray): PdfExtractionResult {
+        if (bytes.isEmpty()) return PdfExtractionResult("", 0, 0)
+        val collector = StringBuilder()
+        var decompressedCount = 0
+
+        val streamMarker = "stream".toByteArray(Charsets.ISO_8859_1)
+        val endStreamMarker = "endstream".toByteArray(Charsets.ISO_8859_1)
+        val flateHint = "/FlateDecode"
+        var searchPos = 0
+
+        while (searchPos < bytes.size && collector.length < MAX_EXTRACTED_CHARS) {
+            val streamIdx = indexOfBytes(bytes, streamMarker, searchPos)
+            if (streamIdx < 0) break
+
+            // Avoid matching "endstream" or words ending in "stream"
+            val prevByte = if (streamIdx > 0) bytes[streamIdx - 1].toInt().toChar() else '\n'
+            val nextIdx = streamIdx + streamMarker.size
+            if (prevByte.isLetterOrDigit() || nextIdx >= bytes.size) {
+                searchPos = nextIdx
+                continue
+            }
+
+            // Stream data begins right after EOL (\r\n, \n, or \r)
+            val dataStart = when {
+                bytes[nextIdx] == '\r'.code.toByte() && nextIdx + 1 < bytes.size && bytes[nextIdx + 1] == '\n'.code.toByte() -> nextIdx + 2
+                bytes[nextIdx] == '\n'.code.toByte() || bytes[nextIdx] == '\r'.code.toByte() -> nextIdx + 1
+                else -> {
+                    searchPos = nextIdx
+                    continue
+                }
+            }
+
+            val endIdx = indexOfBytes(bytes, endStreamMarker, dataStart)
+            if (endIdx < 0) break
+
+            var dataEnd = endIdx
+            while (dataEnd > dataStart && (bytes[dataEnd - 1] == '\n'.code.toByte() || bytes[dataEnd - 1] == '\r'.code.toByte())) {
+                dataEnd--
+            }
+
+            val headerStart = (streamIdx - 512).coerceAtLeast(0)
+            val header = String(bytes, headerStart, streamIdx - headerStart, Charsets.ISO_8859_1)
+            val isFlate = header.contains(flateHint, ignoreCase = true)
+
+            if (dataEnd > dataStart) {
+                val contentText: String = if (isFlate) {
+                    val inflated = tryInflate(bytes, dataStart, dataEnd - dataStart)
+                    if (inflated != null) {
+                        decompressedCount++
+                        String(inflated, Charsets.ISO_8859_1)
+                    } else ""
+                } else {
+                    String(bytes, dataStart, dataEnd - dataStart, Charsets.ISO_8859_1)
+                }
+
+                if (contentText.isNotEmpty() &&
+                    (contentText.contains("Tj") || contentText.contains("TJ") || contentText.contains("BT"))
+                ) {
+                    extractPdfOperators(contentText, collector)
+                }
+            }
+
+            searchPos = endIdx + endStreamMarker.size
+        }
+
+        // Fallback scan for PDFs with inline text operators outside stream markers
+        val wholeLatin = String(bytes, Charsets.ISO_8859_1)
+        if (collector.length < 20) {
+            extractPdfOperators(wholeLatin, collector)
+        }
+
+        val estimatedPages = Regex("/Type\\s*/Page\\b(?!s)").findAll(wholeLatin).count()
+
+        val normalized = collector.toString()
+            .replace(Regex("[ \\t\\x0B\\f\\r]+"), " ")
+            .replace(Regex(" ?\\n ?"), "\n")
+            .replace(Regex("\\n{3,}"), "\n\n")
+            .trim()
+            .take(MAX_EXTRACTED_CHARS)
+
+        return PdfExtractionResult(normalized, decompressedCount, estimatedPages)
+    }
+
+    private fun tryInflate(source: ByteArray, offset: Int, length: Int): ByteArray? {
+        return inflateWithNoWrap(source, offset, length, nowrap = false)
+            ?: inflateWithNoWrap(source, offset, length, nowrap = true)
+    }
+
+    private fun inflateWithNoWrap(source: ByteArray, offset: Int, length: Int, nowrap: Boolean): ByteArray? {
+        val inflater = java.util.zip.Inflater(nowrap)
+        return try {
+            inflater.setInput(source, offset, length)
+            val buffer = ByteArray(4096)
+            val output = ByteArrayOutputStream()
+            while (!inflater.finished() && output.size() < MAX_PDF_STREAM_BYTES) {
+                val count = inflater.inflate(buffer)
+                if (count == 0) {
+                    if (inflater.needsInput() || inflater.needsDictionary()) break
+                } else {
+                    output.write(buffer, 0, count)
+                }
+            }
+            if (output.size() > 0) output.toByteArray() else null
+        } catch (_: Exception) {
+            null
+        } finally {
+            inflater.end()
+        }
+    }
+
+    private fun extractPdfOperators(content: String, out: StringBuilder) {
+        val len = content.length
+        var i = 0
+        while (i < len && out.length < MAX_EXTRACTED_CHARS) {
+            when (content[i]) {
+                '(' -> {
+                    val (decoded, nextIdx) = readPdfLiteralString(content, i)
+                    val lookAhead = content.substring(nextIdx, minOf(len, nextIdx + 12)).trimStart()
+                    if (lookAhead.startsWith("Tj") || lookAhead.startsWith("'") || lookAhead.startsWith("\"")) {
+                        appendPrintableChunk(decoded, out)
+                        if (lookAhead.startsWith("'") || lookAhead.startsWith("\"")) out.append('\n')
+                    }
+                    i = nextIdx
+                }
+                '<' -> {
+                    if (i + 1 < len && content[i + 1] != '<') {
+                        val closeIdx = content.indexOf('>', i + 1)
+                        if (closeIdx > i + 1 && closeIdx - i < 2048) {
+                            val lookAhead = content.substring(closeIdx + 1, minOf(len, closeIdx + 12)).trimStart()
+                            if (lookAhead.startsWith("Tj")) {
+                                val decoded = decodePdfHexString(content.substring(i + 1, closeIdx))
+                                appendPrintableChunk(decoded, out)
+                            }
+                            i = closeIdx + 1
+                            continue
+                        }
+                    }
+                    i++
+                }
+                '[' -> {
+                    val closeBracket = findMatchingBracket(content, i)
+                    if (closeBracket > i + 1) {
+                        val lookAhead = content.substring(closeBracket + 1, minOf(len, closeBracket + 10)).trimStart()
+                        if (lookAhead.startsWith("TJ")) {
+                            parseTjArray(content.substring(i + 1, closeBracket), out)
+                            out.append(' ')
+                            i = closeBracket + 1
+                            continue
+                        }
+                    }
+                    i++
+                }
+                'T' -> {
+                    if (i + 1 < len && (content[i + 1] == '*' || content[i + 1] == 'd' || content[i + 1] == 'D')) {
+                        if (out.isNotEmpty() && out.last() != '\n') out.append('\n')
+                        i += 2
+                    } else {
+                        i++
+                    }
+                }
+                else -> i++
+            }
+        }
+    }
+
+    private fun parseTjArray(arrayBody: String, out: StringBuilder) {
+        var i = 0
+        val len = arrayBody.length
+        val lineBuf = StringBuilder()
+        while (i < len) {
+            val ch = arrayBody[i]
+            when {
+                ch == '(' -> {
+                    val (decoded, nextIdx) = readPdfLiteralString(arrayBody, i)
+                    lineBuf.append(decoded)
+                    i = nextIdx
+                }
+                ch == '<' -> {
+                    val closeIdx = arrayBody.indexOf('>', i + 1)
+                    if (closeIdx > i + 1) {
+                        lineBuf.append(decodePdfHexString(arrayBody.substring(i + 1, closeIdx)))
+                        i = closeIdx + 1
+                    } else {
+                        i++
+                    }
+                }
+                ch == '-' || ch.isDigit() -> {
+                    val start = i
+                    i++
+                    while (i < len && (arrayBody[i].isDigit() || arrayBody[i] == '.')) i++
+                    val num = arrayBody.substring(start, i).toDoubleOrNull() ?: 0.0
+                    // Large negative kerning adjustment typically represents a word space in PDF TJ arrays
+                    if (num <= -120.0 && lineBuf.isNotEmpty() && lineBuf.last() != ' ') {
+                        lineBuf.append(' ')
+                    }
+                }
+                else -> i++
+            }
+        }
+        appendPrintableChunk(lineBuf.toString(), out)
+    }
+
+    private fun readPdfLiteralString(source: String, startIndex: Int): Pair<String, Int> {
+        val sb = StringBuilder()
+        var i = startIndex + 1
+        var depth = 1
+        val len = source.length
+        while (i < len && depth > 0) {
+            val ch = source[i]
+            if (ch == '\\' && i + 1 < len) {
+                val next = source[i + 1]
+                when (next) {
+                    'n' -> { sb.append('\n'); i += 2 }
+                    'r' -> { sb.append('\n'); i += 2 }
+                    't' -> { sb.append('\t'); i += 2 }
+                    'b' -> { sb.append(' '); i += 2 }
+                    'f' -> { sb.append('\n'); i += 2 }
+                    '(', ')', '\\' -> { sb.append(next); i += 2 }
+                    '\r' -> {
+                        i += if (i + 2 < len && source[i + 2] == '\n') 3 else 2
+                    }
+                    '\n' -> { i += 2 }
+                    in '0'..'7' -> {
+                        var octEnd = i + 2
+                        while (octEnd < len && octEnd < i + 4 && source[octEnd] in '0'..'7') octEnd++
+                        val code = source.substring(i + 1, octEnd).toIntOrNull(8)
+                        if (code != null && code in 32..126) sb.append(code.toChar())
+                        else if (code == 10 || code == 13) sb.append('\n')
+                        i = octEnd
+                    }
+                    else -> { sb.append(next); i += 2 }
+                }
+            } else if (ch == '(') {
+                depth++
+                sb.append(ch)
+                i++
+            } else if (ch == ')') {
+                depth--
+                if (depth > 0) sb.append(ch)
+                i++
+            } else {
+                sb.append(ch)
+                i++
+            }
+        }
+        return sb.toString() to i
+    }
+
+    private fun decodePdfHexString(hexRaw: String): String {
+        val hex = hexRaw.filter { it.isLetterOrDigit() }
+        if (hex.isEmpty()) return ""
+        val padded = if (hex.length % 2 == 1) "${hex}0" else hex
+        val bytes = ByteArray(padded.length / 2)
+        for (i in bytes.indices) {
+            bytes[i] = padded.substring(i * 2, i * 2 + 2).toIntOrNull(16)?.toByte() ?: return ""
+        }
+        // Handle UTF-16BE BOM
+        return if (bytes.size >= 2 && bytes[0] == 0xFE.toByte() && bytes[1] == 0xFF.toByte()) {
+            String(bytes, 2, bytes.size - 2, Charsets.UTF_16BE)
+        } else {
+            String(bytes, Charsets.ISO_8859_1)
+        }
+    }
+
+    private fun findMatchingBracket(source: String, startIndex: Int): Int {
+        var i = startIndex + 1
+        var inString = false
+        val len = source.length
+        while (i < len && i - startIndex < 32_768) {
+            val ch = source[i]
+            if (inString) {
+                if (ch == '\\') {
+                    i += 2
+                    continue
+                } else if (ch == ')') {
+                    inString = false
+                }
+            } else {
+                if (ch == '(') inString = true
+                else if (ch == ']') return i
+            }
+            i++
+        }
+        return -1
+    }
+
+    private fun appendPrintableChunk(raw: String, out: StringBuilder) {
+        val cleaned = raw.filter { it == '\n' || it == '\t' || it.code in 32..126 || it.code in 160..65533 }.trim()
+        if (cleaned.isNotEmpty() && cleaned.any { it.isLetterOrDigit() }) {
+            if (out.isNotEmpty() && out.last() != '\n' && out.last() != ' ') out.append(' ')
+            out.append(cleaned)
+        }
+    }
+
+    private fun indexOfBytes(haystack: ByteArray, needle: ByteArray, start: Int): Int {
+        if (needle.isEmpty() || start < 0 || haystack.size < needle.size) return -1
+        val limit = haystack.size - needle.size
+        var i = start
+        while (i <= limit) {
+            if (haystack[i] == needle[0]) {
+                var matched = true
+                for (j in 1 until needle.size) {
+                    if (haystack[i + j] != needle[j]) {
+                        matched = false
+                        break
+                    }
+                }
+                if (matched) return i
+            }
+            i++
+        }
+        return -1
     }
 
     private fun readZipEntry(zip: ZipInputStream): String {
@@ -249,6 +607,13 @@ class DocumentProcessor(private val context: Context) {
             baos.write(buffer, 0, count)
         }
         return baos.toString("UTF-8")
+    }
+
+    companion object {
+        const val MAX_EXTRACTED_CHARS = 250_000
+        private const val MAX_TEXT_FILE_BYTES = 2_000_000
+        private const val MAX_PDF_BYTES = 4_000_000
+        private const val MAX_PDF_STREAM_BYTES = 512_000
     }
 
     private fun detectDates(text: String): List<String> {

@@ -80,6 +80,61 @@
         "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp" }
       },
       "required": ["userId", "role", "content", "createdAt", "updatedAt"]
+    },
+    "EncryptedVaultManifest": {
+      "title": "EncryptedVaultManifest",
+      "description": "Metadata envelope for an AES-256-GCM encrypted backup of offline vector memories and/or document search indexes (zero plaintext content stored)",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Owner UID" },
+        "label": { "type": "string", "description": "User-facing snapshot label" },
+        "scope": { "type": "string", "enum": ["VECTORS", "DOCUMENT_INDEX", "BOTH"] },
+        "cryptoVersion": { "type": "string", "enum": ["ARENACLOUD_AES256GCM_V1"] },
+        "kdfIterations": { "type": "integer", "description": "PBKDF2-HMAC-SHA256 iteration count" },
+        "saltBase64": { "type": "string", "description": "Base64-encoded 16-byte random salt" },
+        "ivBase64": { "type": "string", "description": "Base64-encoded 12-byte GCM IV" },
+        "ciphertextSha256": { "type": "string", "description": "Lowercase hex SHA-256 digest of full ciphertext bytes" },
+        "aadHashHex": { "type": "string", "description": "Lowercase hex SHA-256 digest of authenticated associated data" },
+        "chunkCount": { "type": "integer", "description": "Number of ciphertext chunk documents" },
+        "encryptedBytesSize": { "type": "integer", "description": "Total encrypted payload size in bytes" },
+        "itemCount": { "type": "integer", "description": "Total exported memory + document count" },
+        "vectorDim": { "type": "integer", "description": "Embedding dimension (0 or 128)" },
+        "hasVectors": { "type": "boolean", "description": "True when offline vector memories are included" },
+        "hasDocumentIndex": { "type": "boolean", "description": "True when document index records are included" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp on creation" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp on update" }
+      },
+      "required": [
+        "userId",
+        "label",
+        "scope",
+        "cryptoVersion",
+        "kdfIterations",
+        "saltBase64",
+        "ivBase64",
+        "ciphertextSha256",
+        "aadHashHex",
+        "chunkCount",
+        "encryptedBytesSize",
+        "itemCount",
+        "vectorDim",
+        "hasVectors",
+        "hasDocumentIndex",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "EncryptedVaultChunk": {
+      "title": "EncryptedVaultChunk",
+      "description": "Immutable slice of base64-encoded AES-256-GCM ciphertext belonging to an EncryptedVaultManifest",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Owner UID" },
+        "chunkIndex": { "type": "integer", "description": "Zero-based chunk sequence index" },
+        "dataBase64": { "type": "string", "description": "Base64 ciphertext slice (<= 300 KB)" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp" }
+      },
+      "required": ["userId", "chunkIndex", "dataBase64", "createdAt"]
     }
   },
   "firestore": {
@@ -102,6 +157,14 @@
     "/users/{userId}/conversations/{conversationId}/messages/{messageId}": {
       "schema": { "$ref": "#/entities/CloudMessage" },
       "description": "Messages belonging to a synced user conversation"
+    },
+    "/users/{userId}/encrypted_vaults/{vaultId}": {
+      "schema": { "$ref": "#/entities/EncryptedVaultManifest" },
+      "description": "Encrypted backup manifests for offline vector memories and document indexes"
+    },
+    "/users/{userId}/encrypted_vaults/{vaultId}/chunks/{chunkId}": {
+      "schema": { "$ref": "#/entities/EncryptedVaultChunk" },
+      "description": "Immutable encrypted ciphertext chunks belonging to a user vault snapshot"
     }
   }
 }

@@ -1,9 +1,14 @@
 package com.example.ui.screens
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -12,10 +17,15 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.data.local.*
+import com.example.domain.ConversationTaxonomy
 import com.example.ui.ArenaContender
 import com.example.ui.components.ArenaCard
 import com.example.ui.components.StatusPill
@@ -81,15 +91,31 @@ fun ConversationListDialog(
     onTogglePin: (String) -> Unit,
     onToggleArchive: (String) -> Unit,
     onMergeIntoCurrent: (String) -> Unit,
+    onEditLabels: ((ConversationEntity) -> Unit)? = null,
     onDismiss: () -> Unit
 ) {
     var search by remember { mutableStateOf("") }
     var showArchived by remember { mutableStateOf(false) }
+    var selectedCategory by remember { mutableStateOf<String?>(null) }
+    var selectedTag by remember { mutableStateOf<String?>(null) }
+    var selectedColorHex by remember { mutableStateOf<String?>(null) }
 
-    val filtered = remember(conversations, search, showArchived) {
+    val availableCategories = remember(conversations) { ConversationTaxonomy.collectCategories(conversations) }
+    val availableTags = remember(conversations) { ConversationTaxonomy.collectAllTags(conversations) }
+    val usedColors = remember(conversations) {
+        conversations.map { it.colorLabelHex }.filter { it.isNotBlank() }.distinct()
+    }
+
+    val filtered = remember(conversations, search, showArchived, selectedCategory, selectedTag, selectedColorHex) {
         conversations.filter { c ->
             (showArchived || !c.isArchived) &&
-                (search.isBlank() || c.title.contains(search, ignoreCase = true) || c.tagsCsv.contains(search, ignoreCase = true))
+                ConversationTaxonomy.matchesFilter(
+                    conversation = c,
+                    query = search,
+                    selectedCategory = selectedCategory,
+                    selectedTag = selectedTag,
+                    selectedColorHex = selectedColorHex
+                )
         }
     }
     val projectMap = remember(projects) { projects.associateBy { it.id } }
@@ -114,23 +140,79 @@ fun ConversationListDialog(
         },
         text = {
             Column(
-                modifier = Modifier.heightIn(max = 420.dp),
+                modifier = Modifier.heightIn(max = 460.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 OutlinedTextField(
                     value = search,
                     onValueChange = { search = it },
-                    placeholder = { Text("Search chats…") },
+                    placeholder = { Text("Search title, category, or tag…") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(8.dp)
                 )
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
                     FilterChip(
                         selected = showArchived,
                         onClick = { showArchived = !showArchived },
-                        label = { Text(if (showArchived) "Showing archived" else "Include archived") }
+                        label = { Text(if (showArchived) "Archived" else "Include archived") }
                     )
+                    availableCategories.forEach { cat ->
+                        val active = selectedCategory.equals(cat, ignoreCase = true)
+                        FilterChip(
+                            selected = active,
+                            onClick = { selectedCategory = if (active) null else cat },
+                            label = { Text(cat) }
+                        )
+                    }
+                    availableTags.forEach { tag ->
+                        val active = selectedTag.equals(tag, ignoreCase = true)
+                        FilterChip(
+                            selected = active,
+                            onClick = { selectedTag = if (active) null else tag },
+                            label = { Text("#$tag") }
+                        )
+                    }
+                }
+                if (usedColors.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text("Color:", style = MaterialTheme.typography.labelSmall, color = ArenaTextTertiary)
+                        FilterChip(
+                            selected = selectedColorHex == null,
+                            onClick = { selectedColorHex = null },
+                            label = { Text("All") }
+                        )
+                        usedColors.forEach { hex ->
+                            val swatch = ConversationTaxonomy.colorLabelForHex(hex)
+                            val c = parseSafeColor(hex)
+                            val active = selectedColorHex.equals(hex, ignoreCase = true)
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .size(36.dp)
+                                    .clip(CircleShape)
+                                    .clickable { selectedColorHex = if (active) null else hex }
+                                    .semantics { contentDescription = "Filter color ${swatch.name}" }
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(20.dp)
+                                        .clip(CircleShape)
+                                        .background(c)
+                                        .border(if (active) 2.5.dp else 1.dp, if (active) ArenaTextPrimary else ArenaBorder, CircleShape)
+                                )
+                            }
+                        }
+                    }
                 }
                 if (filtered.isEmpty()) {
                     Text("No conversations match.", style = MaterialTheme.typography.bodySmall, color = ArenaTextSecondary)
@@ -138,25 +220,68 @@ fun ConversationListDialog(
                     LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         items(filtered, key = { it.id }) { convo ->
                             val isSelected = convo.id == selectedConversationId
+                            val labelColor = if (convo.colorLabelHex.isNotBlank()) parseSafeColor(convo.colorLabelHex) else null
+                            val parsedTags = remember(convo.tagsCsv) { ConversationTaxonomy.parseTags(convo.tagsCsv) }
                             ArenaCard(
                                 containerColor = if (isSelected) ArenaAccentContainer.copy(alpha = 0.5f) else ArenaSecondarySurface,
-                                borderColor = if (isSelected) ArenaAccent else ArenaBorder,
+                                borderColor = when {
+                                    isSelected -> ArenaAccent
+                                    labelColor != null -> labelColor.copy(alpha = 0.5f)
+                                    else -> ArenaBorder
+                                },
                                 onClick = {
                                     onSelect(convo.id)
                                     onDismiss()
                                 }
                             ) {
                                 Row(
-                                    modifier = Modifier.fillMaxWidth(),
+                                    modifier = Modifier.fillMaxWidth().height(IntrinsicSize.Min),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Column(modifier = Modifier.weight(1f)) {
+                                    if (labelColor != null) {
+                                        Box(
+                                            modifier = Modifier
+                                                .width(4.dp)
+                                                .fillMaxHeight()
+                                                .clip(RoundedCornerShape(2.dp))
+                                                .background(labelColor)
+                                        )
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                    }
+                                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                         Text(
                                             text = convo.title,
                                             style = MaterialTheme.typography.titleSmall,
                                             color = ArenaTextPrimary,
                                             fontWeight = if (convo.isPinned) FontWeight.SemiBold else FontWeight.Medium
                                         )
+                                        if (convo.categoryLabel.isNotBlank() || parsedTags.isNotEmpty()) {
+                                            Row(
+                                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                modifier = Modifier.horizontalScroll(rememberScrollState())
+                                            ) {
+                                                if (convo.categoryLabel.isNotBlank()) {
+                                                    val chipTint = labelColor ?: ArenaAccent
+                                                    Text(
+                                                        text = convo.categoryLabel,
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = chipTint,
+                                                        modifier = Modifier
+                                                            .clip(RoundedCornerShape(4.dp))
+                                                            .background(chipTint.copy(alpha = 0.16f))
+                                                            .padding(horizontal = 6.dp, vertical = 1.dp)
+                                                    )
+                                                }
+                                                parsedTags.take(3).forEach { tag ->
+                                                    Text(
+                                                        text = "#$tag",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = ArenaTextSecondary
+                                                    )
+                                                }
+                                            }
+                                        }
                                         val projLabel = convo.projectId?.let { projectMap[it]?.name }
                                         val stats = conversationStats[convo.id]
                                         val msgCountLabel = stats?.let { "${it.messageCount} msgs" }
@@ -170,6 +295,19 @@ fun ConversationListDialog(
                                         ).joinToString(" • ")
                                         if (meta.isNotBlank()) {
                                             Text(meta, style = MaterialTheme.typography.labelSmall, color = ArenaTextSecondary)
+                                        }
+                                    }
+                                    if (onEditLabels != null) {
+                                        IconButton(
+                                            onClick = { onEditLabels(convo) },
+                                            modifier = Modifier.testTag("convo_label_btn_${convo.id}")
+                                        ) {
+                                            Icon(
+                                                Icons.Outlined.Label,
+                                                contentDescription = "Edit tags & color label",
+                                                tint = labelColor ?: ArenaTextTertiary,
+                                                modifier = Modifier.size(18.dp)
+                                            )
                                         }
                                     }
                                     IconButton(onClick = { onTogglePin(convo.id) }) {

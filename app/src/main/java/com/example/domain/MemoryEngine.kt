@@ -41,14 +41,19 @@ class MemoryEngine(private val db: ArenaDatabase) {
         includeGlobalMemories: Boolean,
         includeDocuments: Boolean,
         attachedDocIds: Set<String> = emptySet(),
-        isPrivateMode: Boolean
+        isPrivateMode: Boolean,
+        pinnedChunkKeys: Set<String> = emptySet(),
+        vectorMap: Map<String, FloatArray> = emptyMap(),
+        globalSystemInstructions: String = "",
+        activePersonaName: String = "",
+        docEmbeddings: DocumentEmbeddingSnapshot? = null
     ): ContextPackage {
         val keywords = extractKeywords(userQuery)
         val approvedMemories = if (isPrivateMode) emptyList() else db.memoryDao().getApproved()
         val explicitAgentMemIds = agent?.selectedMemoryIdsCsv
             ?.split(",")?.map { it.trim() }?.filter { it.isNotBlank() }?.toSet().orEmpty()
 
-        // Step 1-3: Filter & score memories with strict project isolation
+        // Step 1-3: Filter & semantically rank memories with strict project isolation
         val candidateMemories = approvedMemories.filter { mem ->
             when {
                 explicitAgentMemIds.contains(mem.id) -> true
@@ -60,16 +65,35 @@ class MemoryEngine(private val db: ArenaDatabase) {
             }
         }
 
-        val scoredMemories = candidateMemories.map { mem ->
-            val score = scoreTextMatch(keywords, "${mem.title} ${mem.content} ${mem.tagsCsv}") +
-                (if (explicitAgentMemIds.contains(mem.id)) 10 else 0) +
-                (if (project != null && mem.projectId == project.id) 3 else 0) +
-                (if (mem.classification == "CONFIRMED_FACT" || mem.classification == "PROJECT_DECISION") 2 else 0)
-            mem to score
-        }.filter { it.second > 0 || explicitAgentMemIds.contains(it.first.id) }
-            .sortedByDescending { it.second }
+        val semanticMatches = SemanticVectorEngine.rankMemories(
+            query = userQuery,
+            memories = candidateMemories,
+            cachedVectors = vectorMap,
+            minScore = 0.0f
+        ).associateBy { it.memory.id }
+
+        val rankedMemories = candidateMemories.map { mem ->
+            val match = semanticMatches[mem.id]
+            val semanticScore = (match?.combinedScore ?: 0f) * 10f
+            val lexicalBoost = scoreTextMatch(keywords, "${mem.title} ${mem.content} ${mem.tagsCsv}").toFloat()
+            val score = semanticScore + lexicalBoost +
+                (if (explicitAgentMemIds.contains(mem.id)) 10f else 0f) +
+                (if (project != null && mem.projectId == project.id) 3f else 0f) +
+                (if (mem.classification == "CONFIRMED_FACT" || mem.classification == "PROJECT_DECISION") 2f else 0f)
+            Triple(mem, score, match?.cosineScore ?: 0f)
+        }.filter { (mem, score, cos) ->
+            explicitAgentMemIds.contains(mem.id) ||
+                score >= 1.2f ||
+                cos >= 0.14f ||
+                (semanticMatches[mem.id]?.matchedTerms?.isNotEmpty() == true)
+        }.sortedByDescending { it.second }
             .take(8)
-            .map { it.first }
+
+        val scoredMemories = rankedMemories.map { it.first }
+        val memoryScoreLabels = rankedMemories.map { (mem, _, cos) ->
+            val pct = (cos * 100f).toInt().coerceIn(0, 100)
+            "${mem.title} (${mem.classification} • ${pct}% vec)"
+        }
 
         // Mark accessed timestamps
         if (scoredMemories.isNotEmpty() && !isPrivateMode) {
@@ -93,22 +117,91 @@ class MemoryEngine(private val db: ArenaDatabase) {
             }
         }
 
-        // Step 5: Retrieve relevant documents (attached first, then keyword-matched in scope)
-        val selectedDocs = mutableListOf<DocumentEntity>()
-        if (includeDocuments || attachedDocIds.isNotEmpty()) {
+        // Step 5: Retrieve pinned chunks first, then top semantic chunks from attached/matched docs
+        val selectedDocTitles = mutableListOf<String>()
+        val selectedDocExcerpts = mutableListOf<String>()
+        val injectedPinnedChunkLabels = mutableListOf<String>()
+        if (includeDocuments || attachedDocIds.isNotEmpty() || pinnedChunkKeys.isNotEmpty()) {
             val allDocs = db.documentDao().getAll()
-            selectedDocs.addAll(allDocs.filter { it.id in attachedDocIds })
-            if (includeDocuments && !isPrivateMode && selectedDocs.size < 3) {
-                val extra = allDocs.filter { doc ->
-                    doc.id !in attachedDocIds &&
-                        (project == null || doc.projectId == project.id)
-                }.map { doc ->
-                    doc to scoreTextMatch(keywords, "${doc.title} ${doc.summary} ${doc.extractedText.take(2000)}")
-                }.filter { it.second > 0 }
-                    .sortedByDescending { it.second }
-                    .take(3 - selectedDocs.size)
-                    .map { it.first }
-                selectedDocs.addAll(extra)
+            val docsById = allDocs.associateBy { it.id }
+
+            // 5a: Explicitly pinned chunks (always prioritized for multi-provider prompts)
+            val pinnedSpecs = pinnedChunkKeys.mapNotNull { DocumentChunker.parseChunkKeySpec(it) }
+            val pinnedDocIds = pinnedSpecs.map { it.documentId }.toSet()
+            pinnedSpecs
+                .groupBy { Triple(it.documentId, it.chunkSize, it.overlap) }
+                .forEach { (groupKey, specs) ->
+                    val (docId, cSize, cOverlap) = groupKey
+                    val doc = docsById[docId] ?: return@forEach
+                    val chunks = DocumentChunker.splitIntoChunks(
+                        documentId = doc.id,
+                        rawText = doc.extractedText.ifBlank { doc.summary },
+                        chunkSize = cSize,
+                        overlap = cOverlap
+                    )
+                    val targetIndices = specs.map { it.index }.toSet()
+                    val chosen = chunks.filter { it.index in targetIndices }.take(4)
+                    if (chosen.isNotEmpty()) {
+                        if (doc.title !in selectedDocTitles) selectedDocTitles.add(doc.title)
+                        chosen.forEach { chunk ->
+                            val heading = chunk.headingHint?.let { " | $it" }.orEmpty()
+                            injectedPinnedChunkLabels.add("${doc.title} #${chunk.index + 1}")
+                            selectedDocExcerpts.add(
+                                "--- Pinned Chunk: ${doc.title} (${doc.fileExtension.uppercase()} #${chunk.index + 1}$heading) ---\n${chunk.text}"
+                            )
+                        }
+                    }
+                }
+
+            // 5b: Attached docs + auto-matched docs ranked with semantic chunk extraction
+            val remainingDocs = mutableListOf<DocumentEntity>()
+            remainingDocs.addAll(allDocs.filter { it.id in attachedDocIds && it.id !in pinnedDocIds })
+            if (includeDocuments && !isPrivateMode && (selectedDocTitles.size + remainingDocs.size) < 3) {
+                val excluded = attachedDocIds + pinnedDocIds
+                val slots = (3 - selectedDocTitles.size - remainingDocs.size).coerceAtLeast(0)
+                if (slots > 0) {
+                    val candidates = allDocs.filter { doc ->
+                        doc.id !in excluded && (project == null || doc.projectId == project.id)
+                    }
+                    val embeddingRanked = if (docEmbeddings != null && docEmbeddings.docVectors.isNotEmpty()) {
+                        DocumentEmbeddingIndex.rankDocuments(
+                            query = userQuery,
+                            documents = candidates,
+                            snapshot = docEmbeddings,
+                            minScore = 0.14f
+                        ).map { it.document }
+                    } else {
+                        emptyList()
+                    }
+                    val keywordRanked = candidates.map { doc ->
+                        doc to scoreTextMatch(keywords, "${doc.title} ${doc.summary} ${doc.extractedText.take(2400)}")
+                    }.filter { it.second > 0 }
+                        .sortedByDescending { it.second }
+                        .map { it.first }
+                    val mergedExtra = (embeddingRanked + keywordRanked).distinctBy { it.id }.take(slots)
+                    remainingDocs.addAll(mergedExtra)
+                }
+            }
+
+            remainingDocs.forEach { doc ->
+                val body = doc.extractedText.ifBlank { doc.summary }
+                val chunks = DocumentChunker.splitIntoChunks(doc.id, body)
+                val rankedChunks = DocumentChunker.rankChunksForQuery(userQuery, chunks, topK = 2)
+                if (doc.title !in selectedDocTitles) selectedDocTitles.add(doc.title)
+                if (rankedChunks.isNotEmpty()) {
+                    rankedChunks.forEach { scored ->
+                        val heading = scored.chunk.headingHint?.let { " | $it" }.orEmpty()
+                        val pct = (scored.semanticScore * 100f).toInt().coerceIn(0, 100)
+                        val matchSuffix = if (userQuery.isNotBlank() && pct > 0) " • ${pct}%" else ""
+                        selectedDocExcerpts.add(
+                            "--- Document: ${doc.title} (${doc.fileExtension.uppercase()} #${scored.chunk.index + 1}$heading$matchSuffix) ---\n${scored.chunk.text}"
+                        )
+                    }
+                } else if (body.isNotBlank()) {
+                    selectedDocExcerpts.add(
+                        "--- Document: ${doc.title} (${doc.fileExtension.uppercase()}) ---\n${body.take(1600)}"
+                    )
+                }
             }
         }
 
@@ -117,7 +210,13 @@ class MemoryEngine(private val db: ArenaDatabase) {
 
         // Step 7: Assemble concise system prompt
         val sb = StringBuilder()
-        sb.appendLine("You are Arena Studio, a precise, concise personal AI workspace assistant.")
+        sb.appendLine("You are Arena Studio, a helpful AI assistant. Answer the user's request directly and concisely.")
+        val trimmedGlobal = globalSystemInstructions.trim()
+        if (trimmedGlobal.isNotEmpty()) {
+            val personaHeader = if (activePersonaName.isNotBlank()) " — $activePersonaName" else ""
+            sb.appendLine("\n[GLOBAL SYSTEM INSTRUCTIONS$personaHeader]")
+            sb.appendLine(trimmedGlobal)
+        }
         if (isPrivateMode) {
             sb.appendLine("PRIVATE MODE ACTIVE: Session is isolated. Do not reference or assume persistent personal memories.")
         }
@@ -136,7 +235,8 @@ class MemoryEngine(private val db: ArenaDatabase) {
         if (scoredMemories.isNotEmpty()) {
             sb.appendLine("\n[RELEVANT PERSISTENT MEMORIES]")
             scoredMemories.forEach { m ->
-                sb.appendLine("- (${m.category}/${m.classification}) ${m.title}: ${m.content}")
+                val tagsSuffix = if (m.tagsCsv.isNotBlank()) " [tags: ${m.tagsCsv}]" else ""
+                sb.appendLine("- (${m.category}/${m.classification}) ${m.title}: ${m.content}$tagsSuffix")
             }
         }
         if (conflicts.isNotEmpty()) {
@@ -147,13 +247,9 @@ class MemoryEngine(private val db: ArenaDatabase) {
             sb.appendLine("\n[RELATED PRIOR DISCUSSION EXCERPTS]")
             convoSnippets.forEach { sb.appendLine("- $it") }
         }
-        if (selectedDocs.isNotEmpty()) {
-            sb.appendLine("\n[RELEVANT DOCUMENT EXCERPTS]")
-            selectedDocs.forEach { doc ->
-                val excerpt = doc.extractedText.take(1600).ifBlank { doc.summary }
-                sb.appendLine("--- Document: ${doc.title} (${doc.fileExtension.uppercase()}) ---")
-                sb.appendLine(excerpt)
-            }
+        if (selectedDocExcerpts.isNotEmpty()) {
+            sb.appendLine("\n[RELEVANT DOCUMENT CHUNKS]")
+            selectedDocExcerpts.forEach { sb.appendLine(it) }
         }
 
         val prompt = sb.toString().trim()
@@ -161,8 +257,11 @@ class MemoryEngine(private val db: ArenaDatabase) {
             put("privateMode", isPrivateMode)
             put("project", project?.name ?: "None")
             put("agent", agent?.name ?: "Default")
-            put("memories", JSONArray(scoredMemories.map { "${it.title} (${it.classification})" }))
-            put("documents", JSONArray(selectedDocs.map { it.title }))
+            put("persona", activePersonaName.ifBlank { "Balanced" })
+            put("globalInstructionsChars", trimmedGlobal.length)
+            put("memories", JSONArray(memoryScoreLabels))
+            put("documents", JSONArray(selectedDocTitles))
+            put("pinnedChunks", JSONArray(injectedPinnedChunkLabels))
             put("conversationSnippets", JSONArray(convoSnippets))
             put("conflicts", JSONArray(conflicts))
             put("estimatedTokens", prompt.length / 4)
@@ -172,7 +271,7 @@ class MemoryEngine(private val db: ArenaDatabase) {
             systemPrompt = prompt,
             selectedMemoryIds = scoredMemories.map { it.id },
             selectedMemoryTitles = scoredMemories.map { it.title },
-            selectedDocTitles = selectedDocs.map { it.title },
+            selectedDocTitles = selectedDocTitles,
             matchedConversationSnippets = convoSnippets,
             conflictWarnings = conflicts,
             estimatedTokens = (prompt.length / 4).coerceAtLeast(1),
@@ -225,6 +324,32 @@ class MemoryEngine(private val db: ArenaDatabase) {
         )
         db.memoryDao().upsert(candidate)
         return candidate
+    }
+
+    /**
+     * Scans recent non-private conversations offline to surface missed user facts,
+     * preferences, and project decisions as PENDING_REVIEW candidates (never auto-approved).
+     */
+    suspend fun scanConversationsForFacts(limitMessages: Int = 120): List<MemoryEntity> {
+        val convos = db.conversationDao().getAll().associateBy { it.id }
+        val recentUserMsgs = db.messageDao().getRecent(limitMessages)
+            .filter { it.role == "user" && it.content.isNotBlank() }
+        val created = mutableListOf<MemoryEntity>()
+        for (msg in recentUserMsgs) {
+            val convo = convos[msg.conversationId] ?: continue
+            if (convo.isPrivate) continue
+            val candidate = suggestMemoryCandidateIfRelevant(
+                userText = msg.content,
+                conversationId = convo.id,
+                conversationTitle = convo.title,
+                projectId = convo.projectId
+            )
+            if (candidate != null) {
+                created.add(candidate)
+                if (created.size >= 15) break
+            }
+        }
+        return created
     }
 
     fun findDuplicate(content: String, existing: List<MemoryEntity>): MemoryEntity? {

@@ -2,6 +2,9 @@ package com.example.data.local
 
 import android.content.Context
 import android.database.Cursor
+import androidx.room.withTransaction
+import com.example.domain.DocumentSearchResult
+import com.example.domain.DocumentSearchUtils
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.withContext
@@ -43,6 +46,7 @@ class ArenaRepository(
     val knowledgeEdges: Flow<List<KnowledgeEdgeEntity>> = db.knowledgeEdgeDao().observeAll()
     val localModelCatalog: Flow<List<LocalModelCatalogEntity>> = db.localModelCatalogDao().observeAll()
     val conversationStats: Flow<List<ConversationStatsRow>> = db.messageDao().observeConversationStats()
+    val assistantTelemetry: Flow<List<MessageEntity>> = db.messageDao().observeAssistantTelemetry()
 
     fun observeMessages(conversationId: String): Flow<List<MessageEntity>> =
         db.messageDao().observeForConversation(conversationId)
@@ -51,6 +55,137 @@ class ArenaRepository(
         db.providerDao().insertAllIgnore(DefaultCatalogSeeds.defaultProviders)
         db.agentDao().insertAllIgnore(DefaultCatalogSeeds.defaultAgents)
         db.localModelCatalogDao().insertAllIgnore(DefaultCatalogSeeds.defaultLocalModelCatalog)
+        if (db.promptTemplateDao().count() == 0) {
+            db.promptTemplateDao().insertAllIgnore(com.example.domain.PromptTemplateEngine.starterBenchmarkTemplates)
+        }
+        ensureDocumentFtsSynced()
+    }
+
+    suspend fun restoreStarterTemplates() = withContext(Dispatchers.IO) {
+        db.promptTemplateDao().insertAllIgnore(com.example.domain.PromptTemplateEngine.starterBenchmarkTemplates)
+    }
+
+    suspend fun resetProviderTelemetry() = withContext(Dispatchers.IO) {
+        val all = db.providerDao().getAll()
+        all.forEach { p ->
+            db.providerDao().upsert(
+                p.copy(
+                    totalInputTokens = 0L,
+                    totalOutputTokens = 0L,
+                    requestCount = 0,
+                    errorCount = 0,
+                    lastLatencyMs = 0L
+                )
+            )
+        }
+    }
+
+    suspend fun upsertDocumentAndIndex(doc: DocumentEntity) = withContext(Dispatchers.IO) {
+        db.withTransaction {
+            db.documentDao().upsert(doc)
+            db.documentFtsDao().deleteByDocId(doc.id)
+            db.documentFtsDao().insert(doc.toFtsEntity())
+        }
+    }
+
+    suspend fun deleteDocumentAndIndex(docId: String) = withContext(Dispatchers.IO) {
+        db.withTransaction {
+            db.documentDao().deleteById(docId)
+            db.documentFtsDao().deleteByDocId(docId)
+        }
+    }
+
+    suspend fun rebuildDocumentFtsIndex(): Int = withContext(Dispatchers.IO) {
+        val docs = db.documentDao().getAll()
+        db.withTransaction {
+            db.documentFtsDao().clearAll()
+            if (docs.isNotEmpty()) {
+                db.documentFtsDao().insertAll(docs.map { it.toFtsEntity() })
+            }
+        }
+        docs.size
+    }
+
+    suspend fun ensureDocumentFtsSynced(): Int = withContext(Dispatchers.IO) {
+        val docCount = db.documentDao().getAll().size
+        val ftsCount = runCatching { db.documentFtsDao().count() }.getOrDefault(-1)
+        if (ftsCount != docCount) {
+            rebuildDocumentFtsIndex()
+        } else {
+            ftsCount
+        }
+    }
+
+    suspend fun getDocumentFtsCount(): Int = withContext(Dispatchers.IO) {
+        runCatching { db.documentFtsDao().count() }.getOrDefault(0)
+    }
+
+    suspend fun searchDocumentsOffline(
+        rawQuery: String,
+        projectFilter: String = "ALL",
+        formatFilter: String = "ALL"
+    ): List<DocumentSearchResult> = withContext(Dispatchers.IO) {
+        val trimmed = rawQuery.trim()
+        val allDocs = db.documentDao().getAll().filter { doc ->
+            val projectMatch = when (projectFilter) {
+                "ALL" -> true
+                "UNASSIGNED" -> doc.projectId == null
+                else -> doc.projectId == projectFilter
+            }
+            val ext = doc.fileExtension.lowercase()
+            val formatMatch = when (formatFilter.uppercase()) {
+                "ALL" -> true
+                "PDF" -> ext == "pdf"
+                "TXT" -> ext == "txt"
+                "MD" -> ext == "md" || ext == "markdown"
+                "OTHER" -> ext !in setOf("pdf", "txt", "md", "markdown")
+                else -> ext == formatFilter.lowercase()
+            }
+            projectMatch && formatMatch
+        }
+
+        if (trimmed.isEmpty()) {
+            return@withContext allDocs.map { doc ->
+                DocumentSearchResult(
+                    document = doc,
+                    snippet = doc.summary.ifBlank { doc.extractedText.take(180) }.replace(Regex("\\s+"), " ").trim(),
+                    matchedField = "",
+                    matchCount = 0,
+                    score = 0.0
+                )
+            }
+        }
+
+        val tokens = DocumentSearchUtils.extractSearchTokens(trimmed)
+        val ftsQuery = DocumentSearchUtils.buildFtsQuery(trimmed)
+        val byId = allDocs.associateBy { it.id }
+
+        val ftsIds: Set<String>? = if (ftsQuery.isNotEmpty()) {
+            runCatching { db.documentFtsDao().searchDocIds(ftsQuery).toSet() }.getOrNull()
+        } else null
+
+        val lowerQuery = trimmed.lowercase()
+        val matchedDocs: List<DocumentEntity> = when {
+            ftsIds != null && ftsIds.isNotEmpty() -> {
+                ftsIds.mapNotNull { byId[it] }
+            }
+            ftsIds != null && ftsIds.isEmpty() -> {
+                // Fallback substring match for symbols, hyphenated terms, or mid-word substrings
+                allDocs.filter { doc -> docMatchesSubstring(doc, lowerQuery, tokens) }
+            }
+            else -> {
+                allDocs.filter { doc -> docMatchesSubstring(doc, lowerQuery, tokens) }
+            }
+        }
+
+        matchedDocs
+            .map { doc -> DocumentSearchUtils.scoreDocument(doc, trimmed, tokens) }
+            .sortedWith(compareByDescending<DocumentSearchResult> { it.score }.thenByDescending { it.document.lastAccessedAt })
+    }
+
+    private fun docMatchesSubstring(doc: DocumentEntity, lowerQuery: String, tokens: List<String>): Boolean {
+        val haystack = "${doc.title}\n${doc.extractedText}\n${doc.summary}\n${doc.detectedDatesCsv}\n${doc.extractedTablesText}".lowercase()
+        return haystack.contains(lowerQuery) || (tokens.isNotEmpty() && tokens.all { haystack.contains(it) })
     }
 
     suspend fun logActivity(type: String, title: String, detail: String = "", projectId: String? = null) {
@@ -160,17 +295,13 @@ class ArenaRepository(
             results.add(UniversalSearchResult("PROJECT", it.id, it.name, it.description.ifBlank { it.category }, it.id))
         }
 
-        db.documentDao().getAll().filter {
-            it.title.lowercase().contains(q) || it.extractedText.lowercase().contains(q)
-        }.take(10).forEach {
-            val idx = it.extractedText.lowercase().indexOf(q)
-            val snippet = if (idx >= 0) {
-                val start = (idx - 35).coerceAtLeast(0)
-                val end = (idx + 85).coerceAtMost(it.extractedText.length)
-                it.extractedText.substring(start, end).replace('\n', ' ')
-            } else it.summary.take(120)
-            results.add(UniversalSearchResult("DOCUMENT", it.id, it.title, snippet, it.projectId))
-        }
+        searchDocumentsOffline(rawQuery, projectFilter = "ALL", formatFilter = "ALL")
+            .take(10)
+            .forEach { result ->
+                val doc = result.document
+                val snippet = result.snippet.ifBlank { doc.summary.take(120) }
+                results.add(UniversalSearchResult("DOCUMENT", doc.id, doc.title, snippet, doc.projectId))
+            }
 
         db.researchDao().getAll().filter {
             it.query.lowercase().contains(q) || it.summary.lowercase().contains(q) || it.keyFindings.lowercase().contains(q)
@@ -201,6 +332,7 @@ class ArenaRepository(
             if (it.localPath.isNotBlank()) runCatching { File(it.localPath).delete() }
             db.documentDao().deleteById(it.id)
         }
+        db.documentFtsDao().clearAll()
         db.researchDao().getAll().forEach { db.researchDao().deleteById(it.id) }
         db.taskDao().getAll().forEach { db.taskDao().deleteById(it.id) }
         db.decisionDao().getAll().forEach { db.decisionDao().deleteById(it.id) }

@@ -41,6 +41,49 @@ private val TRANSIENT_SERVER_ERROR_PHRASES = listOf(
     "deadline exceeded",
 )
 
+internal data class GeminiRequestPayload(
+    val systemInstruction: String?,
+    val contents: List<Content>
+)
+
+internal fun buildGeminiRequestPayload(messages: List<ChatPayloadMessage>): GeminiRequestPayload {
+    val systemInstruction = messages
+        .filter { it.role.equals("system", ignoreCase = true) && it.content.isNotBlank() }
+        .joinToString("\n\n") { it.content.trim() }
+        .ifBlank { null }
+
+    val normalizedTurns = mutableListOf<Pair<String, String>>()
+    for (msg in messages) {
+        val text = msg.content.trim()
+        if (text.isEmpty()) continue
+        val geminiRole = when (msg.role.lowercase()) {
+            "user" -> "user"
+            "assistant", "model" -> "model"
+            else -> continue
+        }
+        if (normalizedTurns.isEmpty() && geminiRole == "model") {
+            continue
+        }
+        if (normalizedTurns.isNotEmpty() && normalizedTurns.last().first == geminiRole) {
+            val prev = normalizedTurns.removeAt(normalizedTurns.lastIndex)
+            normalizedTurns.add(geminiRole to "${prev.second}\n\n$text")
+        } else {
+            normalizedTurns.add(geminiRole to text)
+        }
+    }
+
+    val lastUserIndex = normalizedTurns.indexOfLast { it.first == "user" }
+    require(lastUserIndex >= 0) { "Cannot send request without a user message." }
+
+    val contents = normalizedTurns.subList(0, lastUserIndex + 1).map { (role, text) ->
+        content(role = role) { text(text) }
+    }
+    return GeminiRequestPayload(
+        systemInstruction = systemInstruction,
+        contents = contents
+    )
+}
+
 /**
  * Firebase AI Logic (Gemini) service backed by App Check attestation.
  * Requires no API keys. Uses gemini-4-hydrogen (ThinkingLevel.LOW) by default
@@ -108,7 +151,7 @@ class FirebaseAiLogicService {
             }
         },
         systemInstruction = systemInstructionText?.takeIf { it.isNotBlank() }?.let { text ->
-            content { text(text) }
+            content(role = "system") { text(text) }
         }
     )
 
@@ -206,30 +249,11 @@ class FirebaseAiLogicService {
         streaming: Boolean
     ): Flow<StreamEvent> = flow {
         val startTime = System.currentTimeMillis()
-        val systemInstruction = messages
-            .filter { it.role == "system" && it.content.isNotBlank() }
-            .joinToString("\n\n") { it.content }
-            .ifBlank { null }
-
-        val dialogMessages = messages.filter { it.role == "user" || it.role == "assistant" }
-        val lastUserIdx = dialogMessages.indexOfLast { it.role == "user" }
-        val promptText = if (lastUserIdx >= 0) {
-            dialogMessages[lastUserIdx].content
-        } else {
-            messages.lastOrNull()?.content.orEmpty().ifBlank { "Hello" }
-        }
-
-        val historyContents: List<Content> = if (lastUserIdx > 0) {
-            dialogMessages.subList(0, lastUserIdx).mapNotNull { msg ->
-                val text = msg.content.trim()
-                if (text.isEmpty()) null
-                else {
-                    val role = if (msg.role == "assistant") "model" else "user"
-                    content(role) { text(text) }
-                }
-            }
-        } else {
-            emptyList()
+        val requestPayload = try {
+            buildGeminiRequestPayload(messages)
+        } catch (e: IllegalArgumentException) {
+            emit(StreamEvent.Failure(e.message ?: "Missing user prompt."))
+            return@flow
         }
 
         val (primaryName, primaryLevel) = resolveModelAndLevel(modelId)
@@ -237,7 +261,7 @@ class FirebaseAiLogicService {
             createModel(
                 modelName = primaryName,
                 level = primaryLevel,
-                systemInstructionText = systemInstruction,
+                systemInstructionText = requestPayload.systemInstruction,
                 temperature = temperature,
                 topP = topP,
                 maxOutputTokens = maxOutputTokens
@@ -247,7 +271,7 @@ class FirebaseAiLogicService {
             createModel(
                 modelName = DEFAULT_FALLBACK_MODEL,
                 level = ThinkingLevel.MINIMAL,
-                systemInstructionText = systemInstruction,
+                systemInstructionText = requestPayload.systemInstruction,
                 temperature = temperature,
                 topP = topP,
                 maxOutputTokens = maxOutputTokens
@@ -272,8 +296,7 @@ class FirebaseAiLogicService {
             ) { model, activeModelName ->
                 val buffer = StringBuilder()
                 if (streaming) {
-                    val chat = model.startChat(history = historyContents)
-                    chat.sendMessageStream(promptText).collect { chunk ->
+                    model.generateContentStream(requestPayload.contents).collect { chunk ->
                         val delta = chunk.text
                         if (!delta.isNullOrEmpty()) {
                             emittedAnyDelta = true
@@ -282,8 +305,7 @@ class FirebaseAiLogicService {
                         }
                     }
                 } else {
-                    val chat = model.startChat(history = historyContents)
-                    val response = chat.sendMessage(promptText)
+                    val response = model.generateContent(requestPayload.contents)
                     val text = response.text.orEmpty()
                     if (text.isNotEmpty()) {
                         buffer.append(text)

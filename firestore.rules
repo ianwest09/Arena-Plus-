@@ -84,6 +84,34 @@ service cloud.firestore {
              data.updatedAt is timestamp && data.updatedAt <= request.time;
     }
 
+    function isValidEncryptedVaultManifest(data) {
+      return data.userId is string && data.userId == request.auth.uid &&
+             data.label is string && data.label.size() >= 1 && data.label.size() <= 80 &&
+             data.scope in ['VECTORS', 'DOCUMENT_INDEX', 'BOTH'] &&
+             data.cryptoVersion == 'ARENACLOUD_AES256GCM_V1' &&
+             data.kdfIterations is int && data.kdfIterations >= 50000 && data.kdfIterations <= 500000 &&
+             data.saltBase64 is string && data.saltBase64.size() >= 16 && data.saltBase64.size() <= 64 &&
+             data.ivBase64 is string && data.ivBase64.size() >= 12 && data.ivBase64.size() <= 32 &&
+             data.ciphertextSha256 is string && data.ciphertextSha256.size() == 64 && data.ciphertextSha256.matches('^[a-f0-9]{64}$') &&
+             data.aadHashHex is string && data.aadHashHex.size() == 64 && data.aadHashHex.matches('^[a-f0-9]{64}$') &&
+             data.chunkCount is int && data.chunkCount >= 1 && data.chunkCount <= 60 &&
+             data.encryptedBytesSize is int && data.encryptedBytesSize >= 16 && data.encryptedBytesSize <= 15000000 &&
+             data.itemCount is int && data.itemCount >= 0 && data.itemCount <= 20000 &&
+             data.vectorDim is int && data.vectorDim >= 0 && data.vectorDim <= 4096 &&
+             data.hasVectors is bool &&
+             data.hasDocumentIndex is bool &&
+             (data.hasVectors || data.hasDocumentIndex) &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidEncryptedVaultChunk(data) {
+      return data.userId is string && data.userId == request.auth.uid &&
+             data.chunkIndex is int && data.chunkIndex >= 0 && data.chunkIndex < 60 &&
+             data.dataBase64 is string && data.dataBase64.size() >= 1 && data.dataBase64.size() <= 300000 &&
+             data.createdAt is timestamp && data.createdAt <= request.time;
+    }
+
     match /users/{userId} {
       allow get: if isOwner(userId) && isValidId(userId);
       allow list: if false;
@@ -155,6 +183,42 @@ service cloud.firestore {
                            incoming().createdAt == existing().createdAt &&
                            incoming().diff(existing()).affectedKeys().hasOnly(['content', 'modelId', 'providerName', 'updatedAt']);
           allow delete: if isOwner(userId) && isValidId(conversationId) && isValidId(messageId);
+        }
+      }
+
+      match /encrypted_vaults/{vaultId} {
+        allow get: if isOwner(userId) && isValidId(vaultId);
+        allow list: if isOwner(userId);
+        allow create: if isOwner(userId) && isValidId(vaultId) &&
+                         incoming().keys().hasAll([
+                           'userId', 'label', 'scope', 'cryptoVersion', 'kdfIterations',
+                           'saltBase64', 'ivBase64', 'ciphertextSha256', 'aadHashHex',
+                           'chunkCount', 'encryptedBytesSize', 'itemCount', 'vectorDim',
+                           'hasVectors', 'hasDocumentIndex', 'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'userId', 'label', 'scope', 'cryptoVersion', 'kdfIterations',
+                           'saltBase64', 'ivBase64', 'ciphertextSha256', 'aadHashHex',
+                           'chunkCount', 'encryptedBytesSize', 'itemCount', 'vectorDim',
+                           'hasVectors', 'hasDocumentIndex', 'createdAt', 'updatedAt'
+                         ]) &&
+                         isValidEncryptedVaultManifest(incoming());
+        allow update: if isOwner(userId) && isValidId(vaultId) &&
+                         isValidEncryptedVaultManifest(incoming()) &&
+                         incoming().userId == existing().userId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['label', 'updatedAt']);
+        allow delete: if isOwner(userId) && isValidId(vaultId);
+
+        match /chunks/{chunkId} {
+          allow get: if isOwner(userId) && isValidId(vaultId) && isValidId(chunkId);
+          allow list: if isOwner(userId) && isValidId(vaultId);
+          allow create: if isOwner(userId) && isValidId(vaultId) && isValidId(chunkId) &&
+                           incoming().keys().hasAll(['userId', 'chunkIndex', 'dataBase64', 'createdAt']) &&
+                           incoming().keys().hasOnly(['userId', 'chunkIndex', 'dataBase64', 'createdAt']) &&
+                           isValidEncryptedVaultChunk(incoming());
+          allow update: if false;
+          allow delete: if isOwner(userId) && isValidId(vaultId) && isValidId(chunkId);
         }
       }
     }

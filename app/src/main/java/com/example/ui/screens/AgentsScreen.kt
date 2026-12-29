@@ -78,7 +78,11 @@ fun AgentsScreen(
                         }
                     }
                     Spacer(modifier = Modifier.height(8.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
                         Button(
                             onClick = {
                                 viewModel.createNewConversation(
@@ -89,6 +93,10 @@ fun AgentsScreen(
                             },
                             colors = ButtonDefaults.buttonColors(containerColor = ArenaAccent, contentColor = ArenaOnAccent)
                         ) { Text("Start session") }
+                        OutlinedButton(
+                            onClick = { viewModel.openTaskRunnerForAgent(agent.id) },
+                            modifier = Modifier.testTag("agent_run_task_${agent.id}")
+                        ) { Text("Run Task") }
                         OutlinedButton(onClick = { editingAgent = agent; showEditor = true }) { Text("Configure") }
                         if (agent.isCustom) {
                             IconButton(onClick = { viewModel.deleteAgent(agent) }) {

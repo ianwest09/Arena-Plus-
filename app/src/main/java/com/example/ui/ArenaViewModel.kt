@@ -10,14 +10,38 @@ import androidx.lifecycle.viewModelScope
 import com.example.ArenaStudioApp
 import com.example.data.local.*
 import com.example.data.preferences.StudioPreferences
+import com.example.domain.AgentRunStatus
+import com.example.domain.AgentTaskRun
+import com.example.domain.ChatExportBundle
+import com.example.domain.ChatExportFormat
+import com.example.domain.ChatExportOptions
+import com.example.domain.ChatTranscriptExporter
 import com.example.domain.ContextPackage
+import com.example.domain.DictationState
+import com.example.domain.DocumentChunk
+import com.example.domain.DocumentExportBundle
+import com.example.domain.DocumentMarkdownExporter
+import com.example.domain.DocumentEmbeddingIndex
+import com.example.domain.DocumentEmbeddingSnapshot
+import com.example.domain.DocumentEmbeddingStats
+import com.example.domain.DocumentSearchResult
+import com.example.domain.LlmCompletionOutcome
+import com.example.domain.SemanticVectorEngine
+import com.example.domain.SpeechEngineOption
+import com.example.domain.SystemPersonaPreset
+import com.example.domain.SystemPersonaPresets
+import com.example.domain.TtsVoiceOption
+import com.example.domain.VectorIndexStats
 import com.example.network.ChatPayloadMessage
 import com.example.network.StreamEvent
 import com.example.ui.navigation.ArenaDestination
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.UUID
 
 data class ArenaContender(
@@ -41,6 +65,7 @@ data class ArenaUiState(
     val selectedConversationId: String? = null,
     val selectedProjectId: String? = null,
     val attachedDocIds: Set<String> = emptySet(),
+    val pinnedChunkKeys: Set<String> = emptySet(),
     val isGenerating: Boolean = false,
     val isArenaMode: Boolean = false,
     val arenaContenders: List<ArenaContender> = emptyList(),
@@ -55,8 +80,38 @@ data class ArenaUiState(
     val storageMetrics: StorageMetrics = StorageMetrics(0L, 0L, 0L, 0L),
     val deviceHealth: DeviceHealth = DeviceHealth("Android Device", "13", 0L, 0L, false),
     val statusMessage: String? = null,
-    val speechifyInstalled: Boolean = false
+    val speechifyInstalled: Boolean = false,
+    val whisperInstalled: Boolean = false,
+    val activeSpeechEngineLabel: String = "Auto",
+    val documentSearchQuery: String = "",
+    val documentFormatFilter: String = "ALL",
+    val documentProjectFilter: String = "ALL",
+    val ftsIndexedCount: Int = 0,
+    val isReindexingDocs: Boolean = false,
+    val useHybridDocSearch: Boolean = true,
+    val isScanningFacts: Boolean = false
 )
+
+internal fun assembleChatPayload(
+    systemPrompt: String,
+    historyMessages: List<ChatPayloadMessage>,
+    latestUserText: String
+): List<ChatPayloadMessage> {
+    val cleanUserText = latestUserText.trim()
+    require(cleanUserText.isNotEmpty()) { "User message cannot be blank." }
+    val payload = mutableListOf<ChatPayloadMessage>()
+    if (systemPrompt.isNotBlank()) {
+        payload.add(ChatPayloadMessage("system", systemPrompt.trim()))
+    }
+    payload.addAll(
+        historyMessages.filter {
+            val role = it.role.lowercase()
+            (role == "user" || role == "assistant") && it.content.isNotBlank()
+        }
+    )
+    payload.add(ChatPayloadMessage("user", cleanUserText))
+    return payload
+}
 
 class ArenaViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -65,6 +120,7 @@ class ArenaViewModel(application: Application) : AndroidViewModel(application) {
     val repo = container.repository
     val vault = container.vault
     val speechManager = container.speechManager
+    val dictationManager = container.dictationManager
     val webResearch = container.webResearch
 
     private val _uiState = MutableStateFlow(ArenaUiState())
@@ -92,32 +148,144 @@ class ArenaViewModel(application: Application) : AndroidViewModel(application) {
     val conversationStats: StateFlow<Map<String, ConversationStatsRow>> = repo.conversationStats
         .map { rows -> rows.associateBy { it.conversationId } }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
+    val assistantTelemetry: StateFlow<List<MessageEntity>> = repo.assistantTelemetry
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val isSpeaking: StateFlow<Boolean> = speechManager.isSpeaking
+    val isTtsPaused: StateFlow<Boolean> = speechManager.isPaused
     val speakingLabel: StateFlow<String> = speechManager.speakingLabel
+    val ttsProgress: StateFlow<Float> = speechManager.progressFraction
+    val ttsRate: StateFlow<Float> = speechManager.currentRate
+    val ttsSelectedVoiceName: StateFlow<String> = speechManager.selectedVoiceName
+    val ttsAvailableVoices: StateFlow<List<TtsVoiceOption>> = speechManager.availableVoices
+    val dictationState: StateFlow<DictationState> = dictationManager.dictationState
+    val speechEngines: StateFlow<List<SpeechEngineOption>> = dictationManager.availableEngines
+
+    private val _memoryVectors = MutableStateFlow<Map<String, FloatArray>>(emptyMap())
+    val memoryVectors: StateFlow<Map<String, FloatArray>> = _memoryVectors.asStateFlow()
+
+    private val _vectorIndexStats = MutableStateFlow(
+        VectorIndexStats(0, SemanticVectorEngine.EMBEDDING_DIM, 0L, 0)
+    )
+    val vectorIndexStats: StateFlow<VectorIndexStats> = _vectorIndexStats.asStateFlow()
+
+    private val _docEmbeddingSnapshot = MutableStateFlow(DocumentEmbeddingSnapshot())
+    val docEmbeddingSnapshot: StateFlow<DocumentEmbeddingSnapshot> = _docEmbeddingSnapshot.asStateFlow()
+
+    private val _docEmbeddingStats = MutableStateFlow(DocumentEmbeddingStats())
+    val docEmbeddingStats: StateFlow<DocumentEmbeddingStats> = _docEmbeddingStats.asStateFlow()
+
+    private val _documentSearchResults = MutableStateFlow<List<DocumentSearchResult>>(emptyList())
+    val documentSearchResults: StateFlow<List<DocumentSearchResult>> = _documentSearchResults.asStateFlow()
 
     private val _activeMessages = MutableStateFlow<List<MessageEntity>>(emptyList())
     val activeMessages: StateFlow<List<MessageEntity>> = _activeMessages.asStateFlow()
 
+    private val _agentTaskRun = MutableStateFlow<AgentTaskRun?>(null)
+    val agentTaskRun: StateFlow<AgentTaskRun?> = _agentTaskRun.asStateFlow()
+
+    private val _recentAgentRuns = MutableStateFlow<List<AgentTaskRun>>(emptyList())
+    val recentAgentRuns: StateFlow<List<AgentTaskRun>> = _recentAgentRuns.asStateFlow()
+
+    private val _selectedTaskAgentId = MutableStateFlow("agent_research")
+    val selectedTaskAgentId: StateFlow<String> = _selectedTaskAgentId.asStateFlow()
+
     private var messageObserverJob: Job? = null
     private var streamJob: Job? = null
+    private var docSearchJob: Job? = null
+    private var agentTaskJob: Job? = null
+    private var pendingApprovalDeferred: CompletableDeferred<Boolean>? = null
+    private var lastVectorSignature: Int = 0
+    private var lastDocEmbeddingSignature: Int = 0
 
     init {
         viewModelScope.launch {
             repo.ensureDefaultsSeeded()
             refreshDiagnostics()
+            val prefsNow = container.preferences.preferences.first()
+            speechManager.warmUpVoices(prefsNow.preferredTtsVoiceName, prefsNow.speechRate)
+            val cached = container.vectorStore.loadVectors()
+            val allMems = repo.db.memoryDao().getAll()
+            if (cached.isNotEmpty() && allMems.all { it.id in cached.keys }) {
+                _memoryVectors.value = cached
+                _vectorIndexStats.value = container.vectorStore.readStats(cached.size)
+                lastVectorSignature = computeMemoriesSignature(allMems)
+            } else {
+                val (vecs, stats) = container.vectorStore.rebuildAndPersist(allMems)
+                _memoryVectors.value = vecs
+                _vectorIndexStats.value = stats
+                lastVectorSignature = computeMemoriesSignature(allMems)
+            }
+            val allDocs = repo.db.documentDao().getAll()
+            val cachedDocs = container.documentEmbeddingIndex.loadSnapshot()
+            if (cachedDocs.docVectors.isNotEmpty() && allDocs.all { it.id in cachedDocs.docVectors.keys }) {
+                _docEmbeddingSnapshot.value = cachedDocs
+                _docEmbeddingStats.value = container.documentEmbeddingIndex.snapshotToStats(cachedDocs)
+                lastDocEmbeddingSignature = computeDocsSignature(allDocs)
+            } else {
+                val (snap, stats) = container.documentEmbeddingIndex.rebuildAndPersist(allDocs)
+                _docEmbeddingSnapshot.value = snap
+                _docEmbeddingStats.value = stats
+                lastDocEmbeddingSignature = computeDocsSignature(allDocs)
+            }
+            refreshDocumentSearch()
             val seededProviders = repo.db.providerDao().getAll()
             if (_uiState.value.arenaContenders.isEmpty()) {
                 _uiState.update { it.copy(arenaContenders = buildDefaultArenaContenders(seededProviders)) }
             }
         }
+        viewModelScope.launch {
+            repo.documents.collect { docs ->
+                val sig = computeDocsSignature(docs)
+                if (sig != lastDocEmbeddingSignature) {
+                    lastDocEmbeddingSignature = sig
+                    val (snap, stats) = container.documentEmbeddingIndex.rebuildAndPersist(docs)
+                    _docEmbeddingSnapshot.value = snap
+                    _docEmbeddingStats.value = stats
+                }
+                refreshDocumentSearch()
+            }
+        }
+        viewModelScope.launch {
+            repo.memories.collect { memList ->
+                val sig = computeMemoriesSignature(memList)
+                if (sig != lastVectorSignature) {
+                    lastVectorSignature = sig
+                    val (vecs, stats) = container.vectorStore.rebuildAndPersist(memList)
+                    _memoryVectors.value = vecs
+                    _vectorIndexStats.value = stats
+                }
+            }
+        }
+    }
+
+    private fun computeMemoriesSignature(mems: List<MemoryEntity>): Int {
+        var h = mems.size
+        mems.forEach { m ->
+            h = 31 * h + m.id.hashCode()
+            h = 31 * h + m.title.hashCode()
+            h = 31 * h + m.content.hashCode()
+            h = 31 * h + m.tagsCsv.hashCode()
+            h = 31 * h + m.version
+        }
+        return h
+    }
+
+    private fun computeDocsSignature(docs: List<DocumentEntity>): Int {
+        var h = docs.size
+        docs.forEach { d ->
+            h = 31 * h + d.id.hashCode()
+            h = 31 * h + d.title.hashCode()
+            h = 31 * h + d.extractedText.length
+            h = 31 * h + d.summary.hashCode()
+            h = 31 * h + (d.projectId?.hashCode() ?: 0)
+        }
+        return h
     }
 
     private fun buildDefaultArenaContenders(allProviders: List<ProviderEntity>): List<ArenaContender> {
         val candidates = mutableListOf<ArenaContender>()
-        val readyProviders = allProviders.filter {
-            it.providerType == "FIREBASE_AI_LOGIC" || it.providerType == "LOCAL_NETWORK" || it.encryptedApiKey.isNotBlank()
-        }
+        val readyProviders = allProviders.filter { isProviderReady(it) }
         val pool = if (readyProviders.isNotEmpty()) readyProviders else allProviders
         for (prov in pool) {
             val models = prov.availableModelsCsv.split(",")
@@ -215,13 +383,99 @@ class ArenaViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val metrics = repo.computeStorageMetrics()
             val health = readDeviceHealth(app)
+            val engines = dictationManager.refreshEngines()
+            val resolvedEngine = com.example.domain.VoiceDictationManager.resolvePreferredEngine(
+                engines,
+                preferences.value.preferredSpeechEngineKey
+            )
+            val ftsCount = repo.getDocumentFtsCount()
             _uiState.update {
                 it.copy(
                     storageMetrics = metrics,
                     deviceHealth = health,
-                    speechifyInstalled = speechManager.isSpeechifyInstalled()
+                    speechifyInstalled = speechManager.isSpeechifyInstalled(),
+                    whisperInstalled = engines.any { e -> e.isWhisper },
+                    activeSpeechEngineLabel = resolvedEngine?.label ?: "System Speech",
+                    ftsIndexedCount = ftsCount
                 )
             }
+        }
+    }
+
+    fun updateDocumentSearchQuery(query: String) {
+        _uiState.update { it.copy(documentSearchQuery = query) }
+        refreshDocumentSearch()
+    }
+
+    fun updateDocumentFormatFilter(format: String) {
+        _uiState.update { it.copy(documentFormatFilter = format) }
+        refreshDocumentSearch()
+    }
+
+    fun updateDocumentProjectFilter(projectFilter: String) {
+        _uiState.update { it.copy(documentProjectFilter = projectFilter) }
+        refreshDocumentSearch()
+    }
+
+    fun toggleHybridDocSearch() {
+        _uiState.update { it.copy(useHybridDocSearch = !it.useHybridDocSearch) }
+        refreshDocumentSearch()
+    }
+
+    fun refreshDocumentSearch() {
+        docSearchJob?.cancel()
+        val snap = _uiState.value
+        docSearchJob = viewModelScope.launch {
+            val ftsResults = repo.searchDocumentsOffline(
+                rawQuery = snap.documentSearchQuery,
+                projectFilter = snap.documentProjectFilter,
+                formatFilter = snap.documentFormatFilter
+            )
+            val finalResults = if (snap.useHybridDocSearch && snap.documentSearchQuery.isNotBlank()) {
+                val filteredDocs = repo.db.documentDao().getAll().filter { doc ->
+                    val projectMatch = when (snap.documentProjectFilter) {
+                        "ALL" -> true
+                        "UNASSIGNED" -> doc.projectId == null
+                        else -> doc.projectId == snap.documentProjectFilter
+                    }
+                    val ext = doc.fileExtension.lowercase()
+                    val formatMatch = when (snap.documentFormatFilter.uppercase()) {
+                        "ALL" -> true
+                        "PDF" -> ext == "pdf"
+                        "TXT" -> ext == "txt"
+                        "MD" -> ext == "md" || ext == "markdown"
+                        "OTHER" -> ext !in setOf("pdf", "txt", "md", "markdown")
+                        else -> ext == snap.documentFormatFilter.lowercase()
+                    }
+                    projectMatch && formatMatch
+                }
+                DocumentEmbeddingIndex.mergeHybridResults(
+                    query = snap.documentSearchQuery,
+                    filteredDocs = filteredDocs,
+                    ftsResults = ftsResults,
+                    snapshot = _docEmbeddingSnapshot.value
+                )
+            } else {
+                ftsResults
+            }
+            val ftsCount = repo.getDocumentFtsCount()
+            _documentSearchResults.value = finalResults
+            _uiState.update { it.copy(ftsIndexedCount = ftsCount) }
+        }
+    }
+
+    fun rebuildDocumentSearchIndex() {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isReindexingDocs = true) }
+            val count = repo.rebuildDocumentFtsIndex()
+            val allDocs = repo.db.documentDao().getAll()
+            val (embSnap, embStats) = container.documentEmbeddingIndex.rebuildAndPersist(allDocs)
+            _docEmbeddingSnapshot.value = embSnap
+            _docEmbeddingStats.value = embStats
+            lastDocEmbeddingSignature = computeDocsSignature(allDocs)
+            _uiState.update { it.copy(isReindexingDocs = false, ftsIndexedCount = count) }
+            refreshDocumentSearch()
+            postMessage("Indexed $count doc(s) offline (FTS4 + ${embStats.chunkCount} embedded chunks)")
         }
     }
 
@@ -350,6 +604,25 @@ class ArenaViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun updateConversationOrganization(
+        conversationId: String,
+        categoryLabel: String,
+        colorLabelHex: String,
+        tagsCsv: String
+    ) {
+        viewModelScope.launch {
+            val convo = repo.db.conversationDao().getById(conversationId) ?: return@launch
+            repo.db.conversationDao().upsert(
+                convo.copy(
+                    categoryLabel = categoryLabel.trim().take(28),
+                    colorLabelHex = colorLabelHex.trim(),
+                    tagsCsv = tagsCsv.trim()
+                )
+            )
+            postMessage("Updated chat labels")
+        }
+    }
+
     fun updateConversationProviderModel(conversationId: String, providerId: String, modelId: String) {
         viewModelScope.launch {
             val convo = repo.db.conversationDao().getById(conversationId) ?: return@launch
@@ -437,8 +710,20 @@ class ArenaViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun togglePinChunk(chunkKey: String) {
+        _uiState.update { state ->
+            val updated = if (chunkKey in state.pinnedChunkKeys) state.pinnedChunkKeys - chunkKey else state.pinnedChunkKeys + chunkKey
+            state.copy(pinnedChunkKeys = updated)
+        }
+    }
+
     fun clearAttachedDocs() {
         _uiState.update { it.copy(attachedDocIds = emptySet()) }
+    }
+
+    fun clearPinnedContext() {
+        _uiState.update { it.copy(attachedDocIds = emptySet(), pinnedChunkKeys = emptySet()) }
+        postMessage("Cleared pinned documents and chunks")
     }
 
     fun sendUserMessage(rawText: String, overrideConversationId: String? = null) {
@@ -478,12 +763,13 @@ class ArenaViewModel(application: Application) : AndroidViewModel(application) {
                 attachmentsSummary = attachedSummary,
                 status = if (isOnline.value) "SENT" else "QUEUED"
             )
+            val updatedConvo = convo.copy(title = updatedTitle, updatedAt = System.currentTimeMillis())
+            repo.db.conversationDao().upsert(updatedConvo)
             repo.db.messageDao().upsert(userMsg)
-            repo.db.conversationDao().upsert(convo.copy(title = updatedTitle, updatedAt = System.currentTimeMillis()))
 
             // Extract candidate memory only when NOT in private mode & preference enabled
-            if (!convo.isPrivate && preferences.value.autoExtractMemoryCandidates) {
-                container.memoryEngine.suggestMemoryCandidateIfRelevant(text, convId, updatedTitle, convo.projectId)
+            if (!updatedConvo.isPrivate && preferences.value.autoExtractMemoryCandidates) {
+                container.memoryEngine.suggestMemoryCandidateIfRelevant(text, convId, updatedTitle, updatedConvo.projectId)
             }
 
             if (!isOnline.value) {
@@ -492,7 +778,7 @@ class ArenaViewModel(application: Application) : AndroidViewModel(application) {
                 return@launch
             }
 
-            executeCompletionForConversation(convo.copy(title = updatedTitle), userMsg, attachedIds)
+            executeCompletionForConversation(updatedConvo, userMsg, attachedIds)
             _uiState.update { it.copy(attachedDocIds = emptySet()) }
         }
     }
@@ -566,7 +852,13 @@ class ArenaViewModel(application: Application) : AndroidViewModel(application) {
         excludeIds: Set<String>
     ): List<ChatPayloadMessage> {
         val raw = repo.db.messageDao().getForConversation(conversationId)
-            .filter { it.id !in excludeIds && (it.role == "user" || it.role == "assistant") && it.status == "SENT" }
+            .filter { msg ->
+                val normalizedRole = msg.role.lowercase()
+                msg.id !in excludeIds &&
+                    (normalizedRole == "user" || normalizedRole == "assistant") &&
+                    msg.status == "SENT" &&
+                    msg.content.isNotBlank()
+            }
         val collapsed = mutableListOf<MessageEntity>()
         val seenGroups = mutableSetOf<String>()
         for (msg in raw) {
@@ -579,7 +871,7 @@ class ArenaViewModel(application: Application) : AndroidViewModel(application) {
                 if (winner != null) collapsed.add(winner)
             }
         }
-        return collapsed.takeLast(20).map { ChatPayloadMessage(it.role, it.content) }
+        return collapsed.takeLast(19).map { ChatPayloadMessage(it.role.lowercase(), it.content) }
     }
 
     private fun executeCompletionForConversation(
@@ -605,6 +897,13 @@ class ArenaViewModel(application: Application) : AndroidViewModel(application) {
             val project = convo.projectId?.let { repo.db.projectDao().getById(it) }
             val agent = convo.agentId?.let { repo.db.agentDao().getById(it) }
             val prefs = preferences.value
+            val customPersonas = SystemPersonaPresets.parseCustomPresets(prefs.customPersonaPresetsJson)
+            val (personaName, globalInstr) = SystemPersonaPresets.resolveEffectiveInstructions(
+                enabled = prefs.globalInstructionsEnabled,
+                activePresetId = prefs.activePersonaPresetId,
+                customInstructions = prefs.globalSystemInstructions,
+                customPresets = customPersonas
+            )
 
             val contextPkg = container.memoryEngine.buildContextPackage(
                 userQuery = triggerUserMsg.content,
@@ -614,7 +913,12 @@ class ArenaViewModel(application: Application) : AndroidViewModel(application) {
                 includeGlobalMemories = prefs.includeGlobalMemoriesInContext,
                 includeDocuments = prefs.includeDocumentsInContext,
                 attachedDocIds = attachedDocIds,
-                isPrivateMode = convo.isPrivate
+                isPrivateMode = convo.isPrivate,
+                pinnedChunkKeys = stateSnapshot.pinnedChunkKeys,
+                vectorMap = _memoryVectors.value,
+                globalSystemInstructions = globalInstr,
+                activePersonaName = personaName,
+                docEmbeddings = _docEmbeddingSnapshot.value
             )
 
             val summary = buildString {
@@ -645,33 +949,17 @@ class ArenaViewModel(application: Application) : AndroidViewModel(application) {
             )
             repo.db.messageDao().upsert(assistantMsg)
 
-            val history = buildHistoryPayload(convo.id, setOf(assistantMsgId))
-            val payload = listOf(ChatPayloadMessage("system", contextPkg.systemPrompt)) + history
+            val history = buildHistoryPayload(convo.id, setOf(assistantMsgId, triggerUserMsg.id))
+            val payload = assembleChatPayload(contextPkg.systemPrompt, history, triggerUserMsg.content)
             val apiKey = vault.decryptSecret(provider.encryptedApiKey)
             val streamText = StringBuilder()
 
-            val streamFlow = if (provider.providerType == "FIREBASE_AI_LOGIC") {
-                container.firebaseAiService.streamChatCompletion(
-                    modelId = modelToUse,
-                    messages = payload,
-                    temperature = provider.temperature,
-                    topP = provider.topP,
-                    maxOutputTokens = provider.maxOutputTokens,
-                    streaming = provider.streamingEnabled
-                )
-            } else {
-                container.aiService.streamChatCompletion(
-                    baseUrl = provider.baseUrl,
-                    apiKey = apiKey,
-                    providerType = provider.providerType,
-                    modelId = modelToUse,
-                    messages = payload,
-                    temperature = provider.temperature,
-                    topP = provider.topP,
-                    maxOutputTokens = provider.maxOutputTokens,
-                    streaming = provider.streamingEnabled
-                )
-            }
+            val streamFlow = createProviderStreamFlow(
+                provider = provider,
+                modelId = modelToUse,
+                apiKey = apiKey,
+                payload = payload
+            )
 
             var lastFlushMs = 0L
             streamFlow.collect { event ->
@@ -752,6 +1040,13 @@ class ArenaViewModel(application: Application) : AndroidViewModel(application) {
             val project = convo.projectId?.let { repo.db.projectDao().getById(it) }
             val agent = convo.agentId?.let { repo.db.agentDao().getById(it) }
             val prefs = preferences.value
+            val customPersonas = SystemPersonaPresets.parseCustomPresets(prefs.customPersonaPresetsJson)
+            val (personaName, globalInstr) = SystemPersonaPresets.resolveEffectiveInstructions(
+                enabled = prefs.globalInstructionsEnabled,
+                activePresetId = prefs.activePersonaPresetId,
+                customInstructions = prefs.globalSystemInstructions,
+                customPresets = customPersonas
+            )
 
             val contextPkg = container.memoryEngine.buildContextPackage(
                 userQuery = triggerUserMsg.content,
@@ -761,7 +1056,12 @@ class ArenaViewModel(application: Application) : AndroidViewModel(application) {
                 includeGlobalMemories = prefs.includeGlobalMemoriesInContext,
                 includeDocuments = prefs.includeDocumentsInContext,
                 attachedDocIds = attachedDocIds,
-                isPrivateMode = convo.isPrivate
+                isPrivateMode = convo.isPrivate,
+                pinnedChunkKeys = _uiState.value.pinnedChunkKeys,
+                vectorMap = _memoryVectors.value,
+                globalSystemInstructions = globalInstr,
+                activePersonaName = personaName,
+                docEmbeddings = _docEmbeddingSnapshot.value
             )
 
             val summary = buildString {
@@ -797,9 +1097,9 @@ class ArenaViewModel(application: Application) : AndroidViewModel(application) {
             }
             repo.db.messageDao().upsertAll(slotMessages)
 
-            val excludeIds = slotMessages.map { it.id }.toSet()
+            val excludeIds = slotMessages.map { it.id }.toSet() + triggerUserMsg.id
             val history = buildHistoryPayload(convo.id, excludeIds)
-            val payload = listOf(ChatPayloadMessage("system", contextPkg.systemPrompt)) + history
+            val payload = assembleChatPayload(contextPkg.systemPrompt, history, triggerUserMsg.content)
 
             val jobs = resolvedPairs.mapIndexed { idx, (contender, provider) ->
                 val msg = slotMessages[idx]
@@ -808,28 +1108,12 @@ class ArenaViewModel(application: Application) : AndroidViewModel(application) {
                     val streamText = StringBuilder()
                     var lastFlushMs = 0L
 
-                    val streamFlow = if (provider.providerType == "FIREBASE_AI_LOGIC") {
-                        container.firebaseAiService.streamChatCompletion(
-                            modelId = contender.modelId,
-                            messages = payload,
-                            temperature = provider.temperature,
-                            topP = provider.topP,
-                            maxOutputTokens = provider.maxOutputTokens,
-                            streaming = provider.streamingEnabled
-                        )
-                    } else {
-                        container.aiService.streamChatCompletion(
-                            baseUrl = provider.baseUrl,
-                            apiKey = apiKey,
-                            providerType = provider.providerType,
-                            modelId = contender.modelId,
-                            messages = payload,
-                            temperature = provider.temperature,
-                            topP = provider.topP,
-                            maxOutputTokens = provider.maxOutputTokens,
-                            streaming = provider.streamingEnabled
-                        )
-                    }
+                    val streamFlow = createProviderStreamFlow(
+                        provider = provider,
+                        modelId = contender.modelId,
+                        apiKey = apiKey,
+                        payload = payload
+                    )
 
                     streamFlow.collect { event ->
                         when (event) {
@@ -916,6 +1200,7 @@ class ArenaViewModel(application: Application) : AndroidViewModel(application) {
                 plainApiKeyInput.isNotBlank() -> vault.encryptSecret(plainApiKeyInput.trim())
                 else -> existing?.encryptedApiKey.orEmpty()
             }
+            val clampedTemp = if (providerType == "ANTHROPIC") temperature.coerceIn(0f, 1f) else temperature.coerceIn(0f, 2f)
             val entity = (existing ?: ProviderEntity(id = id, name = name, providerType = providerType, baseUrl = baseUrl, modelId = modelId)).copy(
                 name = name.trim(),
                 providerType = providerType,
@@ -924,7 +1209,7 @@ class ArenaViewModel(application: Application) : AndroidViewModel(application) {
                 modelId = modelId.trim(),
                 contextWindow = contextWindow.coerceIn(1024, 2_000_000),
                 maxOutputTokens = maxOutputTokens.coerceIn(64, 65536),
-                temperature = temperature.coerceIn(0f, 2f),
+                temperature = clampedTemp,
                 topP = topP.coerceIn(0.05f, 1f),
                 streamingEnabled = streamingEnabled,
                 isActive = setActive || existing?.isActive == true,
@@ -943,6 +1228,192 @@ class ArenaViewModel(application: Application) : AndroidViewModel(application) {
                 else "Provider \"${entity.name}\" saved (key encrypted via Keystore)"
             )
         }
+    }
+
+    fun isProviderReady(provider: ProviderEntity): Boolean =
+        provider.providerType == "FIREBASE_AI_LOGIC" ||
+            provider.providerType == "LOCAL_NETWORK" ||
+            provider.encryptedApiKey.isNotBlank()
+
+    fun updateRoutingConfig(
+        provider: ProviderEntity,
+        baseUrl: String,
+        plainApiKeyInput: String,
+        modelId: String,
+        contextWindow: Int,
+        maxOutputTokens: Int,
+        temperature: Float,
+        topP: Float,
+        streamingEnabled: Boolean,
+        activateRoute: Boolean
+    ) {
+        viewModelScope.launch {
+            val encrypted = when {
+                plainApiKeyInput == "__CLEAR__" -> ""
+                plainApiKeyInput.isNotBlank() -> vault.encryptSecret(plainApiKeyInput.trim())
+                else -> provider.encryptedApiKey
+            }
+            val cleanModel = modelId.trim().ifBlank { provider.modelId }
+            val existingModels = provider.availableModelsCsv
+                .split(",")
+                .map { it.trim() }
+                .filter { it.isNotBlank() }
+            val updatedModelsCsv = (listOf(cleanModel) + existingModels)
+                .distinct()
+                .joinToString(",")
+            val clampedTemp = if (provider.providerType == "ANTHROPIC") {
+                temperature.coerceIn(0f, 1f)
+            } else {
+                temperature.coerceIn(0f, 2f)
+            }
+            val updated = provider.copy(
+                baseUrl = baseUrl.trim().ifBlank { provider.baseUrl },
+                encryptedApiKey = encrypted,
+                modelId = cleanModel,
+                availableModelsCsv = updatedModelsCsv,
+                contextWindow = contextWindow.coerceIn(1024, 2_000_000),
+                maxOutputTokens = maxOutputTokens.coerceIn(64, 32768),
+                temperature = clampedTemp,
+                topP = topP.coerceIn(0.05f, 1f),
+                streamingEnabled = streamingEnabled,
+                isActive = activateRoute || provider.isActive,
+                lastStatus = when {
+                    provider.providerType == "FIREBASE_AI_LOGIC" -> "App Check ready (no key required)"
+                    encrypted.isNotBlank() || provider.providerType == "LOCAL_NETWORK" -> "Route configured"
+                    else -> "API key required"
+                },
+                updatedAt = System.currentTimeMillis()
+            )
+            repo.db.providerDao().upsert(updated)
+            if (activateRoute) {
+                repo.db.providerDao().setActive(updated.id)
+            }
+            repo.logActivity("PROVIDER", "Updated routing", "${updated.name} → $cleanModel")
+            postMessage(
+                if (activateRoute) "Activated ${updated.name} ($cleanModel)"
+                else "Saved ${updated.name} routing settings"
+            )
+        }
+    }
+
+    private fun createProviderStreamFlow(
+        provider: ProviderEntity,
+        modelId: String,
+        apiKey: String,
+        payload: List<ChatPayloadMessage>
+    ): Flow<StreamEvent> {
+        return if (provider.providerType == "FIREBASE_AI_LOGIC") {
+            container.firebaseAiService.streamChatCompletion(
+                modelId = modelId,
+                messages = payload,
+                temperature = provider.temperature,
+                topP = provider.topP,
+                maxOutputTokens = provider.maxOutputTokens,
+                streaming = provider.streamingEnabled
+            )
+        } else {
+            container.aiService.streamChatCompletion(
+                baseUrl = provider.baseUrl,
+                apiKey = apiKey,
+                providerType = provider.providerType,
+                modelId = modelId,
+                messages = payload,
+                temperature = provider.temperature,
+                topP = provider.topP,
+                maxOutputTokens = provider.maxOutputTokens,
+                streaming = provider.streamingEnabled
+            )
+        }
+    }
+
+    private suspend fun collectSingleCompletion(
+        provider: ProviderEntity,
+        messages: List<ChatPayloadMessage>
+    ): LlmCompletionOutcome {
+        val apiKey = vault.decryptSecret(provider.encryptedApiKey)
+        val buffer = StringBuilder()
+        var finalText = ""
+        var totalTokens = 0
+        var resolvedModel = provider.modelId
+        var failureMessage: String? = null
+
+        createProviderStreamFlow(provider, provider.modelId, apiKey, messages).collect { event ->
+            when (event) {
+                is StreamEvent.Reset -> buffer.clear()
+                is StreamEvent.Delta -> buffer.append(event.text)
+                is StreamEvent.Completed -> {
+                    finalText = event.fullText.ifBlank { buffer.toString() }
+                    totalTokens = event.inputTokens + event.outputTokens
+                    resolvedModel = event.resolvedModel.ifBlank { provider.modelId }
+                }
+                is StreamEvent.Failure -> {
+                    failureMessage = event.message
+                }
+            }
+        }
+
+        return if (failureMessage == null && finalText.isNotBlank()) {
+            repo.db.providerDao().upsert(
+                provider.copy(
+                    totalInputTokens = provider.totalInputTokens + (totalTokens / 2),
+                    totalOutputTokens = provider.totalOutputTokens + (totalTokens - totalTokens / 2),
+                    requestCount = provider.requestCount + 1,
+                    lastStatus = "Agent task ok",
+                    updatedAt = System.currentTimeMillis()
+                )
+            )
+            LlmCompletionOutcome(
+                success = true,
+                text = finalText,
+                tokensUsed = totalTokens,
+                resolvedBackendLabel = provider.name,
+                resolvedModelId = resolvedModel
+            )
+        } else {
+            val errMsg = failureMessage ?: "Empty response from ${provider.name}."
+            repo.db.providerDao().upsert(
+                provider.copy(
+                    errorCount = provider.errorCount + 1,
+                    lastStatus = errMsg.take(60),
+                    updatedAt = System.currentTimeMillis()
+                )
+            )
+            LlmCompletionOutcome(
+                success = false,
+                resolvedBackendLabel = provider.name,
+                resolvedModelId = provider.modelId,
+                errorMessage = errMsg
+            )
+        }
+    }
+
+    private suspend fun resolveTaskRunnerProvider(): ProviderEntity? {
+        val dedicatedId = preferences.value.agentTaskProviderId
+        if (dedicatedId.isNotBlank()) {
+            repo.db.providerDao().getById(dedicatedId)?.let { return it }
+        }
+        return repo.db.providerDao().getActive() ?: repo.db.providerDao().getAll().firstOrNull()
+    }
+
+    private suspend fun completeWithRoutingFallback(
+        primary: ProviderEntity,
+        messages: List<ChatPayloadMessage>
+    ): LlmCompletionOutcome {
+        val first = collectSingleCompletion(primary, messages)
+        if (first.success) return first
+
+        val allowFallback = preferences.value.routingAutoFallbackGemini
+        if (allowFallback && primary.providerType != "FIREBASE_AI_LOGIC") {
+            val geminiFallback = repo.db.providerDao().getAll()
+                .firstOrNull { it.providerType == "FIREBASE_AI_LOGIC" }
+            if (geminiFallback != null) {
+                val second = collectSingleCompletion(geminiFallback, messages)
+                if (second.success) {
+                    return second.copy(resolvedBackendLabel = "${geminiFallback.name} (fallback)")
+                }
+            }
+        }
+        return first
     }
 
     fun activateProvider(providerId: String) {
@@ -1058,6 +1529,13 @@ class ArenaViewModel(application: Application) : AndroidViewModel(application) {
     suspend fun previewProjectContext(projectId: String, sampleQuery: String): ContextPackage {
         val project = repo.db.projectDao().getById(projectId)
         val prefs = preferences.value
+        val customPersonas = SystemPersonaPresets.parseCustomPresets(prefs.customPersonaPresetsJson)
+        val (personaName, globalInstr) = SystemPersonaPresets.resolveEffectiveInstructions(
+            enabled = prefs.globalInstructionsEnabled,
+            activePresetId = prefs.activePersonaPresetId,
+            customInstructions = prefs.globalSystemInstructions,
+            customPresets = customPersonas
+        )
         val query = sampleQuery.trim().ifBlank { "project goals documents memories decisions" }
         return container.memoryEngine.buildContextPackage(
             userQuery = query,
@@ -1067,7 +1545,12 @@ class ArenaViewModel(application: Application) : AndroidViewModel(application) {
             includeGlobalMemories = prefs.includeGlobalMemoriesInContext,
             includeDocuments = prefs.includeDocumentsInContext,
             attachedDocIds = _uiState.value.attachedDocIds,
-            isPrivateMode = false
+            isPrivateMode = false,
+            pinnedChunkKeys = _uiState.value.pinnedChunkKeys,
+            vectorMap = _memoryVectors.value,
+            globalSystemInstructions = globalInstr,
+            activePersonaName = personaName,
+            docEmbeddings = _docEmbeddingSnapshot.value
         )
     }
 
@@ -1132,6 +1615,101 @@ class ArenaViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun rebuildMemoryVectors() {
+        viewModelScope.launch {
+            val allMems = repo.db.memoryDao().getAll()
+            val (vecs, stats) = container.vectorStore.rebuildAndPersist(allMems)
+            _memoryVectors.value = vecs
+            _vectorIndexStats.value = stats
+            lastVectorSignature = computeMemoriesSignature(allMems)
+            postMessage("Indexed ${stats.memoryCount} memory vector(s) (${stats.dimensions}d, ${stats.vocabTermsIndexed} terms)")
+        }
+    }
+
+    fun scanConversationsForFacts() {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isScanningFacts = true) }
+            val found = container.memoryEngine.scanConversationsForFacts()
+            _uiState.update { it.copy(isScanningFacts = false) }
+            postMessage(
+                if (found.isEmpty()) "No new unreviewed facts detected in recent chats"
+                else "Queued ${found.size} extracted fact candidate(s) for review"
+            )
+        }
+    }
+
+    fun approveAllPendingMemories(onApprovedEach: ((MemoryEntity) -> Unit)? = null) {
+        viewModelScope.launch {
+            val pending = repo.db.memoryDao().getAll().filter { it.status == "PENDING_REVIEW" }
+            if (pending.isEmpty()) return@launch
+            val now = System.currentTimeMillis()
+            pending.forEach { mem ->
+                val updated = mem.copy(status = "APPROVED", lastAccessedAt = now)
+                repo.db.memoryDao().upsert(updated)
+                onApprovedEach?.invoke(updated)
+            }
+            postMessage("Approved ${pending.size} pending fact(s)")
+        }
+    }
+
+    fun discardAllPendingMemories(onDeletedId: ((String) -> Unit)? = null) {
+        viewModelScope.launch {
+            val pending = repo.db.memoryDao().getAll().filter { it.status == "PENDING_REVIEW" }
+            pending.forEach { mem ->
+                repo.db.memoryDao().deleteById(mem.id)
+                repo.db.knowledgeEdgeDao().deleteEdgesForEntity(mem.id)
+                onDeletedId?.invoke(mem.id)
+            }
+            postMessage("Discarded ${pending.size} pending candidate(s)")
+        }
+    }
+
+    fun promoteMemoryToGlobal(mem: MemoryEntity, onSaved: ((MemoryEntity) -> Unit)? = null) {
+        val nextCat = if (mem.category == "PROJECT") "PROFESSIONAL" else mem.category
+        saveMemory(
+            existing = mem,
+            title = mem.title,
+            content = mem.content,
+            category = nextCat,
+            classification = mem.classification,
+            tagsCsv = mem.tagsCsv,
+            projectId = null,
+            onSaved = onSaved
+        )
+    }
+
+    fun detectMemoryConflicts(mems: List<MemoryEntity>): List<String> =
+        container.memoryEngine.detectContradictions(mems.filter { it.status == "APPROVED" })
+
+    fun toggleMemoryTag(mem: MemoryEntity, tag: String, onSaved: ((MemoryEntity) -> Unit)? = null) {
+        val nextTags = SemanticVectorEngine.toggleTag(mem.tagsCsv, tag)
+        saveMemory(
+            existing = mem,
+            title = mem.title,
+            content = mem.content,
+            category = mem.category,
+            classification = mem.classification,
+            tagsCsv = nextTags,
+            projectId = mem.projectId,
+            onSaved = onSaved
+        )
+    }
+
+    fun addMemoryTag(mem: MemoryEntity, tag: String, onSaved: ((MemoryEntity) -> Unit)? = null) {
+        val nextTags = SemanticVectorEngine.addTag(mem.tagsCsv, tag)
+        if (nextTags == mem.tagsCsv) return
+        saveMemory(
+            existing = mem,
+            title = mem.title,
+            content = mem.content,
+            category = mem.category,
+            classification = mem.classification,
+            tagsCsv = nextTags,
+            projectId = mem.projectId,
+            onSaved = onSaved
+        )
+    }
+
     fun addKnowledgeLink(
         sourceType: String, sourceId: String, sourceLabel: String,
         targetType: String, targetId: String, targetLabel: String,
@@ -1148,7 +1726,7 @@ class ArenaViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val result = container.documentProcessor.importFromUri(uri, projectId)
             result.onSuccess { doc ->
-                repo.db.documentDao().upsert(doc)
+                repo.upsertDocumentAndIndex(doc)
                 if (projectId != null) {
                     repo.db.projectDao().getById(projectId)?.let { p ->
                         repo.addEdge("PROJECT", p.id, p.name, "DOCUMENT", doc.id, doc.title, "contains_doc")
@@ -1156,7 +1734,8 @@ class ArenaViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 repo.logActivity("DOCUMENT", "Imported document", doc.title, projectId)
                 refreshDiagnostics()
-                postMessage("Imported ${doc.title}")
+                refreshDocumentSearch()
+                postMessage("Imported & indexed ${doc.title}")
             }.onFailure { err ->
                 postMessage("Import failed: ${err.message}")
             }
@@ -1167,7 +1746,7 @@ class ArenaViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val result = container.documentProcessor.createTextDocument(title, rawText, extension, projectId)
             result.onSuccess { doc ->
-                repo.db.documentDao().upsert(doc)
+                repo.upsertDocumentAndIndex(doc)
                 if (projectId != null) {
                     repo.db.projectDao().getById(projectId)?.let { p ->
                         repo.addEdge("PROJECT", p.id, p.name, "DOCUMENT", doc.id, doc.title, "contains_doc")
@@ -1175,6 +1754,7 @@ class ArenaViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 repo.logActivity("DOCUMENT", "Created text document", doc.title, projectId)
                 refreshDiagnostics()
+                refreshDocumentSearch()
                 postMessage("Indexed ${doc.title}")
             }.onFailure { err ->
                 postMessage("Failed to create document: ${err.message}")
@@ -1185,7 +1765,7 @@ class ArenaViewModel(application: Application) : AndroidViewModel(application) {
     fun assignDocumentProject(doc: DocumentEntity, projectId: String?) {
         viewModelScope.launch {
             val updated = doc.copy(projectId = projectId, lastAccessedAt = System.currentTimeMillis())
-            repo.db.documentDao().upsert(updated)
+            repo.upsertDocumentAndIndex(updated)
             repo.db.knowledgeEdgeDao().deleteEdgesForEntity(doc.id)
             if (projectId != null) {
                 repo.db.projectDao().getById(projectId)?.let { p ->
@@ -1201,8 +1781,9 @@ class ArenaViewModel(application: Application) : AndroidViewModel(application) {
     fun updateDocumentExtractedText(doc: DocumentEntity, updatedText: String) {
         viewModelScope.launch {
             val updated = container.documentProcessor.reindexDocument(doc, updatedText)
-            repo.db.documentDao().upsert(updated)
+            repo.upsertDocumentAndIndex(updated)
             repo.logActivity("DOCUMENT", "Re-indexed extracted text", doc.title, doc.projectId)
+            refreshDocumentSearch()
             postMessage("Re-indexed \"${doc.title}\"")
         }
     }
@@ -1210,10 +1791,16 @@ class ArenaViewModel(application: Application) : AndroidViewModel(application) {
     fun deleteDocument(doc: DocumentEntity) {
         viewModelScope.launch {
             if (doc.localPath.isNotBlank()) runCatching { java.io.File(doc.localPath).delete() }
-            repo.db.documentDao().deleteById(doc.id)
+            repo.deleteDocumentAndIndex(doc.id)
             repo.db.knowledgeEdgeDao().deleteEdgesForEntity(doc.id)
-            _uiState.update { it.copy(attachedDocIds = it.attachedDocIds - doc.id) }
+            _uiState.update { state ->
+                state.copy(
+                    attachedDocIds = state.attachedDocIds - doc.id,
+                    pinnedChunkKeys = state.pinnedChunkKeys.filterNot { it.startsWith("${doc.id}::") }.toSet()
+                )
+            }
             refreshDiagnostics()
+            refreshDocumentSearch()
             postMessage("Deleted ${doc.title}")
         }
     }
@@ -1232,9 +1819,34 @@ class ArenaViewModel(application: Application) : AndroidViewModel(application) {
                 status = "APPROVED"
             )
             repo.db.memoryDao().upsert(mem)
-            repo.db.documentDao().upsert(doc.copy(memorySaved = true))
+            repo.upsertDocumentAndIndex(doc.copy(memorySaved = true))
             repo.addEdge("DOCUMENT", doc.id, doc.title, "MEMORY", mem.id, mem.title, "extracted_to")
             postMessage("Saved document findings to Memory")
+            onSaved?.invoke(mem)
+        }
+    }
+
+    fun saveDocumentChunkToMemory(
+        doc: DocumentEntity,
+        chunk: DocumentChunk,
+        onSaved: ((MemoryEntity) -> Unit)? = null
+    ) {
+        viewModelScope.launch {
+            val headingSuffix = chunk.headingHint?.let { " ($it)" }.orEmpty()
+            val mem = MemoryEntity(
+                id = "mem_${UUID.randomUUID()}",
+                title = "${doc.title.take(28)} #${chunk.index + 1}$headingSuffix".take(64),
+                content = chunk.text.take(1200),
+                category = if (doc.projectId != null) "PROJECT" else "KNOWLEDGE",
+                classification = "CONFIRMED_FACT",
+                tagsCsv = "chunk,document,${doc.fileExtension}",
+                projectId = doc.projectId,
+                sourceLabel = "Doc Chunk: ${doc.title} #${chunk.index + 1}",
+                status = "APPROVED"
+            )
+            repo.db.memoryDao().upsert(mem)
+            repo.addEdge("DOCUMENT", doc.id, doc.title, "MEMORY", mem.id, mem.title, "chunk_to_memory")
+            postMessage("Saved chunk #${chunk.index + 1} to Memory")
             onSaved?.invoke(mem)
         }
     }
@@ -1256,6 +1868,54 @@ class ArenaViewModel(application: Application) : AndroidViewModel(application) {
 
     fun deletePromptTemplate(id: String) {
         viewModelScope.launch { repo.db.promptTemplateDao().deleteById(id) }
+    }
+
+    fun restoreStarterTemplates() {
+        viewModelScope.launch {
+            repo.restoreStarterTemplates()
+            postMessage("Starter benchmark templates loaded")
+        }
+    }
+
+    fun launchArenaBenchmark(
+        title: String,
+        promptText: String,
+        contenders: List<ArenaContender>
+    ) {
+        val cleanPrompt = promptText.trim()
+        if (cleanPrompt.isEmpty()) {
+            postMessage("Prompt cannot be empty.")
+            return
+        }
+        viewModelScope.launch {
+            val resolved = if (contenders.size >= 2) {
+                contenders.take(3)
+            } else {
+                buildDefaultArenaContenders(repo.db.providerDao().getAll())
+            }
+            if (resolved.size < 2) {
+                postMessage("Configure at least 2 models to run an Arena benchmark.")
+                return@launch
+            }
+            _uiState.update {
+                it.copy(
+                    isArenaMode = true,
+                    arenaContenders = resolved
+                )
+            }
+            createNewConversation(
+                title = "Bench: ${title.take(34)}",
+                initialPrompt = cleanPrompt
+            )
+            postMessage("Benchmarking ${resolved.size} model(s) side-by-side")
+        }
+    }
+
+    fun resetProviderTelemetry() {
+        viewModelScope.launch {
+            repo.resetProviderTelemetry()
+            postMessage("Provider token counters reset")
+        }
     }
 
     // ---- Research ----
@@ -1359,9 +2019,219 @@ class ArenaViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    // ---- Autonomous Agent Task Runner ----
+    fun selectTaskAgent(agentId: String) {
+        _selectedTaskAgentId.value = agentId
+    }
+
+    fun openTaskRunnerForAgent(agentId: String) {
+        _selectedTaskAgentId.value = agentId
+        navigateTo(ArenaDestination.TASK_RUNNER)
+    }
+
+    fun startAgentTaskRun(
+        goal: String,
+        agentId: String,
+        allowWeb: Boolean,
+        allowDocs: Boolean,
+        maxSteps: Int,
+        requireApproval: Boolean
+    ) {
+        val cleanGoal = goal.trim()
+        if (cleanGoal.isEmpty()) {
+            postMessage("Enter a research task goal first.")
+            return
+        }
+        if (allowWeb && !isOnline.value && !allowDocs) {
+            postMessage("Offline: enable Local Docs to run offline document research.")
+            return
+        }
+
+        agentTaskJob?.cancel()
+        pendingApprovalDeferred?.cancel()
+        pendingApprovalDeferred = null
+
+        agentTaskJob = viewModelScope.launch {
+            val provider = resolveTaskRunnerProvider()
+            if (provider == null) {
+                postMessage("No AI provider configured. Configure one in Routing.")
+                return@launch
+            }
+            val agent = repo.db.agentDao().getById(agentId)
+                ?: repo.db.agentDao().getAll().firstOrNull()
+            val resolvedAgentName = agent?.name ?: "Research Agent"
+            val resolvedInstructions = agent?.instructions
+                ?: "Gather verified facts from web sources and local documents, citing URLs and titles."
+
+            val effectiveAllowWeb = allowWeb && isOnline.value
+            if (allowWeb && !isOnline.value) {
+                postMessage("Offline mode: running with Local Docs only.")
+            }
+
+            val completedRun = container.agentRunner.runTask(
+                goal = cleanGoal,
+                agentId = agent?.id ?: agentId,
+                agentName = resolvedAgentName,
+                agentInstructions = resolvedInstructions,
+                backendLabel = provider.name,
+                modelId = provider.modelId,
+                allowWeb = effectiveAllowWeb,
+                allowDocs = allowDocs,
+                maxSteps = maxSteps,
+                requireApproval = requireApproval,
+                llmComplete = { messages ->
+                    val freshProvider = resolveTaskRunnerProvider() ?: provider
+                    completeWithRoutingFallback(freshProvider, messages)
+                },
+                onRequestApproval = {
+                    val deferred = CompletableDeferred<Boolean>()
+                    pendingApprovalDeferred = deferred
+                    try {
+                        deferred.await()
+                    } finally {
+                        if (pendingApprovalDeferred === deferred) {
+                            pendingApprovalDeferred = null
+                        }
+                    }
+                },
+                onProgress = { snapshot ->
+                    _agentTaskRun.value = snapshot
+                }
+            )
+
+            _recentAgentRuns.update { existing ->
+                (listOf(completedRun) + existing.filterNot { it.id == completedRun.id }).take(8)
+            }
+            if (completedRun.status == AgentRunStatus.COMPLETED) {
+                repo.logActivity("AGENT", "Completed autonomous task", cleanGoal.take(60))
+                postMessage("Task completed with ${completedRun.sources.size} web source(s) and ${completedRun.matchedDocTitles.size} doc(s)")
+            } else if (completedRun.status == AgentRunStatus.FAILED) {
+                postMessage(completedRun.errorMessage ?: "Autonomous task failed.")
+            }
+        }
+    }
+
+    fun approveCurrentAgentStep() {
+        pendingApprovalDeferred?.complete(true)
+    }
+
+    fun skipCurrentAgentStep() {
+        pendingApprovalDeferred?.complete(false)
+    }
+
+    fun cancelAgentTaskRun() {
+        container.aiService.cancelActiveStream()
+        pendingApprovalDeferred?.cancel()
+        pendingApprovalDeferred = null
+        agentTaskJob?.cancel()
+        agentTaskJob = null
+        _agentTaskRun.update { current ->
+            if (current != null && current.status in setOf(
+                    AgentRunStatus.PLANNING,
+                    AgentRunStatus.RUNNING,
+                    AgentRunStatus.PAUSED_APPROVAL,
+                    AgentRunStatus.SYNTHESIZING
+                )
+            ) {
+                current.copy(
+                    status = AgentRunStatus.CANCELLED,
+                    errorMessage = "Run stopped by user.",
+                    completedAt = System.currentTimeMillis()
+                )
+            } else current
+        }
+        postMessage("Autonomous task stopped")
+    }
+
+    fun loadAgentRunSnapshot(run: AgentTaskRun) {
+        _agentTaskRun.value = run
+    }
+
+    fun saveAgentRunToResearch(run: AgentTaskRun) {
+        if (run.finalReport.isBlank()) return
+        viewModelScope.launch {
+            val item = ResearchItemEntity(
+                id = "res_${UUID.randomUUID()}",
+                query = run.goal,
+                category = "Agent Report",
+                summary = run.finalReport,
+                keyFindings = buildString {
+                    if (run.matchedDocTitles.isNotEmpty()) {
+                        append("Local documents: ${run.matchedDocTitles.joinToString(", ")}\n")
+                    }
+                    if (run.sources.isNotEmpty()) {
+                        append(run.sources.joinToString("\n") { "• ${it.title}: ${it.url}" })
+                    }
+                }.trim(),
+                contradictions = "Synthesized by ${run.agentName} via ${run.backendLabel} (${run.modelId}). Verify citations before acting.",
+                sourcesJson = webResearch.encodeSourcesJson(run.sources),
+                verificationStatus = if (run.sources.size >= 2 || run.matchedDocTitles.isNotEmpty()) "MIXED" else "UNVERIFIED",
+                projectId = null
+            )
+            repo.db.researchDao().upsert(item)
+            repo.logActivity("RESEARCH", "Saved agent report", run.goal.take(60))
+            _agentTaskRun.update { cur -> if (cur?.id == run.id) cur.copy(savedToResearch = true) else cur }
+            _recentAgentRuns.update { list -> list.map { if (it.id == run.id) it.copy(savedToResearch = true) else it } }
+            postMessage("Saved report to Research tab")
+        }
+    }
+
+    fun saveAgentRunToMemory(run: AgentTaskRun) {
+        if (run.finalReport.isBlank()) return
+        viewModelScope.launch {
+            val mem = MemoryEntity(
+                id = "mem_${UUID.randomUUID()}",
+                title = "Task: ${run.goal.take(40)}",
+                content = run.finalReport.take(900),
+                category = "KNOWLEDGE",
+                classification = "UNVERIFIED",
+                tagsCsv = "agent,research",
+                sourceLabel = "${run.agentName} (${run.modelId})",
+                status = "APPROVED"
+            )
+            repo.db.memoryDao().upsert(mem)
+            repo.logActivity("MEMORY", "Saved agent findings", run.goal.take(60))
+            postMessage("Saved report summary to Memory")
+        }
+    }
+
     // ---- Voice & Speechify ----
     fun speakText(text: String, label: String = "Arena Studio") {
-        speechManager.speak(text, preferences.value.speechRate, label)
+        speechManager.speak(
+            text = text,
+            rate = preferences.value.speechRate,
+            label = label,
+            voiceName = preferences.value.preferredTtsVoiceName
+        )
+    }
+
+    fun pauseSpeaking() = speechManager.pause()
+    fun resumeSpeaking() = speechManager.resume()
+    fun togglePlayPauseSpeaking() = speechManager.togglePlayPause()
+    fun rewindSpeaking() = speechManager.rewindChars(220)
+    fun forwardSpeaking() = speechManager.forwardChars(220)
+
+    fun cycleSpeechRate() {
+        val presets = listOf(0.75f, 1.0f, 1.25f, 1.5f, 1.75f, 2.0f)
+        val cur = preferences.value.speechRate
+        val next = presets.firstOrNull { it > cur + 0.04f } ?: presets.first()
+        setSpeechRate(next)
+    }
+
+    fun selectTtsVoice(voiceName: String) {
+        speechManager.selectVoice(voiceName, replayIfActive = true)
+        viewModelScope.launch {
+            container.preferences.setPreferredTtsVoiceName(voiceName)
+        }
+    }
+
+    fun previewTtsVoice(voiceName: String, rate: Float) {
+        speechManager.previewVoice(voiceName, rate)
+    }
+
+    fun refreshTtsVoices() {
+        val voices = speechManager.refreshVoices()
+        postMessage("Found ${voices.size} installed TTS voice(s)")
     }
 
     fun stopSpeaking() {
@@ -1392,8 +2262,10 @@ class ArenaViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val result = container.backupManager.importFromUri(uri, passphrase)
             if (result.success) {
+                repo.rebuildDocumentFtsIndex()
                 repo.logActivity("BACKUP", "Restored backup", result.message)
                 refreshDiagnostics()
+                refreshDocumentSearch()
             }
             postMessage(result.message)
         }
@@ -1403,6 +2275,91 @@ class ArenaViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val json = container.backupManager.exportProjectJsonToString(projectId)
             speechManager.shareViaChooser(json, "Arena Studio Project Export", "Export Project JSON")
+        }
+    }
+
+    suspend fun buildChatExportBundle(
+        conversationId: String,
+        format: ChatExportFormat,
+        options: ChatExportOptions
+    ): ChatExportBundle? = withContext(Dispatchers.IO) {
+        val conversation = repo.db.conversationDao().getById(conversationId) ?: return@withContext null
+        val messages = repo.db.messageDao().getForConversation(conversationId)
+        val projectMap = repo.db.projectDao().getAll().associateBy { it.id }
+        val projectName = conversation.projectId?.let { projectMap[it]?.name }
+
+        val allSummaries = if (options.includeAllThreadSummaries) {
+            val allConvos = repo.db.conversationDao().getAll()
+            val msgsByConvo = repo.db.messageDao().getAll().groupBy { it.conversationId }
+            allConvos.map { c ->
+                ChatTranscriptExporter.buildThreadSummary(
+                    conversation = c,
+                    messages = msgsByConvo[c.id].orEmpty(),
+                    projectName = c.projectId?.let { projectMap[it]?.name }
+                )
+            }
+        } else {
+            emptyList()
+        }
+
+        ChatTranscriptExporter.buildBundle(
+            conversation = conversation,
+            messages = messages,
+            format = format,
+            options = options,
+            projectName = projectName,
+            allThreadSummaries = allSummaries
+        )
+    }
+
+    fun saveChatExportToUri(uri: Uri, bundle: ChatExportBundle) {
+        viewModelScope.launch {
+            val outcome = withContext(Dispatchers.IO) {
+                runCatching {
+                    val bytes = bundle.content.toByteArray(Charsets.UTF_8)
+                    val stream = getApplication<Application>().contentResolver.openOutputStream(uri)
+                        ?: error("Unable to open destination file.")
+                    stream.use { it.write(bytes) }
+                    bytes.size
+                }
+            }
+            outcome.onSuccess { byteCount ->
+                val sizeLabel = if (byteCount < 1024) "$byteCount B" else "${byteCount / 1024} KB"
+                repo.logActivity(
+                    "CHAT",
+                    "Exported chat transcript",
+                    "${bundle.fileName} (${bundle.format.label}, $sizeLabel)"
+                )
+                postMessage("Saved ${bundle.format.label} export (${bundle.fileName}, $sizeLabel)")
+            }.onFailure { err ->
+                postMessage("Export failed: ${err.message ?: "unable to save file"}")
+            }
+        }
+    }
+
+    suspend fun buildDocumentExportBundle(docId: String): DocumentExportBundle? = withContext(Dispatchers.IO) {
+        val doc = repo.db.documentDao().getAll().firstOrNull { it.id == docId } ?: return@withContext null
+        DocumentMarkdownExporter.buildBundle(doc)
+    }
+
+    fun saveDocumentExportToUri(uri: Uri, bundle: DocumentExportBundle) {
+        viewModelScope.launch {
+            val outcome = withContext(Dispatchers.IO) {
+                runCatching {
+                    val bytes = bundle.content.toByteArray(Charsets.UTF_8)
+                    val stream = getApplication<Application>().contentResolver.openOutputStream(uri)
+                        ?: error("Unable to open destination file.")
+                    stream.use { it.write(bytes) }
+                    bytes.size
+                }
+            }
+            outcome.onSuccess { byteCount ->
+                val sizeLabel = if (byteCount < 1024) "$byteCount B" else "${byteCount / 1024} KB"
+                repo.logActivity("DOCUMENT", "Exported document as Markdown", "${bundle.fileName} ($sizeLabel)")
+                postMessage("Saved Markdown export (${bundle.fileName}, $sizeLabel)")
+            }.onFailure { err ->
+                postMessage("Export failed: ${err.message ?: "unable to save file"}")
+            }
         }
     }
 
@@ -1421,21 +2378,171 @@ class ArenaViewModel(application: Application) : AndroidViewModel(application) {
     fun setDefaultPrivateMode(enabled: Boolean) { viewModelScope.launch { container.preferences.setDefaultPrivateMode(enabled) } }
     fun setIncludeGlobalMemories(enabled: Boolean) { viewModelScope.launch { container.preferences.setIncludeGlobalMemories(enabled) } }
     fun setIncludeDocuments(enabled: Boolean) { viewModelScope.launch { container.preferences.setIncludeDocuments(enabled) } }
-    fun setSpeechRate(rate: Float) { viewModelScope.launch { container.preferences.setSpeechRate(rate) } }
+    fun setSpeechRate(rate: Float) {
+        val clamped = rate.coerceIn(0.5f, 2.5f)
+        speechManager.updateSpeechRate(clamped, replayIfActive = true)
+        viewModelScope.launch { container.preferences.setSpeechRate(clamped) }
+    }
+    fun setPreferOfflineSpeech(enabled: Boolean) { viewModelScope.launch { container.preferences.setPreferOfflineSpeech(enabled) } }
+    fun setRoutingAutoFallbackGemini(enabled: Boolean) { viewModelScope.launch { container.preferences.setRoutingAutoFallbackGemini(enabled) } }
+    fun setAgentTaskProviderId(providerId: String) { viewModelScope.launch { container.preferences.setAgentTaskProviderId(providerId) } }
+
+    fun setGlobalInstructionsEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            container.preferences.setGlobalInstructionsEnabled(enabled)
+            postMessage(if (enabled) "Global system instructions enabled" else "Global system instructions paused")
+        }
+    }
+
+    fun selectPersonaPreset(presetId: String) {
+        viewModelScope.launch {
+            val prefs = preferences.value
+            val customPersonas = SystemPersonaPresets.parseCustomPresets(prefs.customPersonaPresetsJson)
+            val chosen = SystemPersonaPresets.findPreset(presetId, customPersonas)
+            container.preferences.setGlobalInstructionsConfig(
+                enabled = prefs.globalInstructionsEnabled,
+                activePresetId = chosen.id,
+                instructions = prefs.globalSystemInstructions
+            )
+            postMessage("Active persona: ${chosen.name}")
+        }
+    }
+
+    fun saveGlobalInstructions(presetId: String, instructions: String) {
+        viewModelScope.launch {
+            val prefs = preferences.value
+            container.preferences.setGlobalInstructionsConfig(
+                enabled = prefs.globalInstructionsEnabled,
+                activePresetId = presetId,
+                instructions = instructions
+            )
+            postMessage("Global instructions saved for all providers")
+        }
+    }
+
+    fun createCustomPersonaPreset(name: String, instruction: String, shortTag: String) {
+        viewModelScope.launch {
+            val prefs = preferences.value
+            val existing = SystemPersonaPresets.parseCustomPresets(prefs.customPersonaPresetsJson)
+            val created = SystemPersonaPresets.createCustomPreset(
+                name = name,
+                instruction = instruction,
+                shortTag = shortTag
+            )
+            val updated = existing + created
+            container.preferences.setCustomPersonaPresetsJson(SystemPersonaPresets.serializeCustomPresets(updated))
+            container.preferences.setGlobalInstructionsConfig(
+                enabled = true,
+                activePresetId = created.id,
+                instructions = ""
+            )
+            postMessage("Saved custom persona: ${created.name}")
+        }
+    }
+
+    fun deleteCustomPersonaPreset(presetId: String) {
+        viewModelScope.launch {
+            val prefs = preferences.value
+            val remaining = SystemPersonaPresets.parseCustomPresets(prefs.customPersonaPresetsJson)
+                .filterNot { it.id == presetId }
+            container.preferences.setCustomPersonaPresetsJson(SystemPersonaPresets.serializeCustomPresets(remaining))
+            if (prefs.activePersonaPresetId == presetId) {
+                container.preferences.setGlobalInstructionsConfig(
+                    enabled = prefs.globalInstructionsEnabled,
+                    activePresetId = SystemPersonaPresets.DEFAULT_PRESET_ID,
+                    instructions = prefs.globalSystemInstructions
+                )
+            }
+            postMessage("Removed custom persona preset")
+        }
+    }
+    fun setPreferredSpeechEngine(key: String) {
+        viewModelScope.launch {
+            container.preferences.setPreferredSpeechEngine(key)
+            val engines = dictationManager.refreshEngines()
+            val chosen = com.example.domain.VoiceDictationManager.resolvePreferredEngine(engines, key)
+            _uiState.update {
+                it.copy(
+                    whisperInstalled = engines.any { e -> e.isWhisper },
+                    activeSpeechEngineLabel = chosen?.label ?: "System Speech"
+                )
+            }
+        }
+    }
+
+    fun refreshSpeechEngines() {
+        val engines = dictationManager.refreshEngines()
+        val chosen = com.example.domain.VoiceDictationManager.resolvePreferredEngine(
+            engines,
+            preferences.value.preferredSpeechEngineKey
+        )
+        _uiState.update {
+            it.copy(
+                whisperInstalled = engines.any { e -> e.isWhisper },
+                activeSpeechEngineLabel = chosen?.label ?: "System Speech"
+            )
+        }
+    }
+
+    fun stopVoiceDictation() = dictationManager.stopListening()
+    fun cancelVoiceDictation() = dictationManager.cancel()
+    fun clearDictationError() = dictationManager.clearError()
 
     fun clearAllUserData() {
         viewModelScope.launch {
             repo.clearAllUserData()
-            _uiState.update { it.copy(selectedConversationId = null, selectedProjectId = null) }
+            _uiState.update {
+                it.copy(
+                    selectedConversationId = null,
+                    selectedProjectId = null,
+                    attachedDocIds = emptySet(),
+                    pinnedChunkKeys = emptySet()
+                )
+            }
             _activeMessages.value = emptyList()
+            _documentSearchResults.value = emptyList()
+            val (vecs, stats) = container.vectorStore.rebuildAndPersist(emptyList())
+            _memoryVectors.value = vecs
+            _vectorIndexStats.value = stats
+            lastVectorSignature = 0
+            val (docSnap, docStats) = container.documentEmbeddingIndex.rebuildAndPersist(emptyList())
+            _docEmbeddingSnapshot.value = docSnap
+            _docEmbeddingStats.value = docStats
+            lastDocEmbeddingSignature = 0
             refreshDiagnostics()
             postMessage("All local user data deleted")
         }
     }
 
+    fun refreshAfterVaultRestore() {
+        viewModelScope.launch {
+            val allMems = repo.db.memoryDao().getAll()
+            val cached = container.vectorStore.loadVectors()
+            if (cached.isNotEmpty() && allMems.all { it.id in cached.keys }) {
+                _memoryVectors.value = cached
+                _vectorIndexStats.value = container.vectorStore.readStats(cached.size)
+            } else {
+                val (vecs, stats) = container.vectorStore.rebuildAndPersist(allMems)
+                _memoryVectors.value = vecs
+                _vectorIndexStats.value = stats
+            }
+            lastVectorSignature = computeMemoriesSignature(allMems)
+            val allDocs = repo.db.documentDao().getAll()
+            val (docSnap, docStats) = container.documentEmbeddingIndex.rebuildAndPersist(allDocs)
+            _docEmbeddingSnapshot.value = docSnap
+            _docEmbeddingStats.value = docStats
+            lastDocEmbeddingSignature = computeDocsSignature(allDocs)
+            refreshDocumentSearch()
+            refreshDiagnostics()
+        }
+    }
+
     override fun onCleared() {
+        pendingApprovalDeferred?.cancel()
+        agentTaskJob?.cancel()
         container.aiService.cancelActiveStream()
         container.connectivity.unregister()
+        dictationManager.release()
         speechManager.release()
         super.onCleared()
     }

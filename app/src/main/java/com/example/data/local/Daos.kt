@@ -5,7 +5,7 @@ import androidx.room.Delete
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
-import androidx.room.Update
+import androidx.room.Upsert
 import kotlinx.coroutines.flow.Flow
 
 @Dao
@@ -22,7 +22,7 @@ interface ProviderDao {
     @Query("SELECT * FROM providers WHERE isActive = 1 LIMIT 1")
     suspend fun getActive(): ProviderEntity?
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Upsert
     suspend fun upsert(provider: ProviderEntity)
 
     @Insert(onConflict = OnConflictStrategy.IGNORE)
@@ -46,7 +46,7 @@ interface ProjectDao {
     @Query("SELECT * FROM projects WHERE id = :id LIMIT 1")
     suspend fun getById(id: String): ProjectEntity?
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Upsert
     suspend fun upsert(project: ProjectEntity)
 
     @Query("DELETE FROM projects WHERE id = :id")
@@ -67,7 +67,7 @@ interface ConversationDao {
     @Query("SELECT * FROM conversations WHERE id = :id LIMIT 1")
     suspend fun getById(id: String): ConversationEntity?
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Upsert
     suspend fun upsert(conversation: ConversationEntity)
 
     @Query("DELETE FROM conversations WHERE id = :id")
@@ -109,13 +109,16 @@ interface MessageDao {
     @Query("SELECT * FROM messages ORDER BY createdAt ASC")
     suspend fun getAll(): List<MessageEntity>
 
+    @Query("SELECT * FROM messages WHERE role = 'assistant' AND status = 'SENT' ORDER BY createdAt DESC LIMIT 1000")
+    fun observeAssistantTelemetry(): Flow<List<MessageEntity>>
+
     @Query("SELECT * FROM messages WHERE id = :id LIMIT 1")
     suspend fun getById(id: String): MessageEntity?
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Upsert
     suspend fun upsert(message: MessageEntity)
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Upsert
     suspend fun upsertAll(messages: List<MessageEntity>)
 
     @Query("DELETE FROM messages WHERE id = :id")
@@ -150,6 +153,9 @@ interface MemoryDao {
 
     @Query("DELETE FROM memories WHERE id = :id")
     suspend fun deleteById(id: String)
+
+    @Query("DELETE FROM memories")
+    suspend fun deleteAll()
 }
 
 @Dao
@@ -163,11 +169,35 @@ interface DocumentDao {
     @Query("SELECT * FROM documents WHERE id = :id LIMIT 1")
     suspend fun getById(id: String): DocumentEntity?
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Upsert
     suspend fun upsert(document: DocumentEntity)
 
     @Query("DELETE FROM documents WHERE id = :id")
     suspend fun deleteById(id: String)
+
+    @Query("DELETE FROM documents")
+    suspend fun deleteAll()
+}
+
+@Dao
+interface DocumentFtsDao {
+    @Insert
+    suspend fun insert(entry: DocumentFtsEntity)
+
+    @Insert
+    suspend fun insertAll(entries: List<DocumentFtsEntity>)
+
+    @Query("DELETE FROM documents_fts WHERE documentId = :docId")
+    suspend fun deleteByDocId(docId: String)
+
+    @Query("DELETE FROM documents_fts")
+    suspend fun clearAll()
+
+    @Query("SELECT COUNT(*) FROM documents_fts")
+    suspend fun count(): Int
+
+    @Query("SELECT documentId FROM documents_fts WHERE documents_fts MATCH :ftsQuery")
+    suspend fun searchDocIds(ftsQuery: String): List<String>
 }
 
 @Dao
@@ -258,6 +288,12 @@ interface PromptTemplateDao {
 
     @Query("SELECT * FROM prompt_templates")
     suspend fun getAll(): List<PromptTemplateEntity>
+
+    @Query("SELECT COUNT(*) FROM prompt_templates")
+    suspend fun count(): Int
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertAllIgnore(templates: List<PromptTemplateEntity>)
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(template: PromptTemplateEntity)

@@ -43,6 +43,8 @@ fun ProjectContextPanel(
     modifier: Modifier = Modifier
 ) {
     val scope = rememberCoroutineScope()
+    val docEmbeddingSnapshot by viewModel.docEmbeddingSnapshot.collectAsState()
+    val uiState by viewModel.uiState.collectAsState()
     var sampleQuery by remember(project.id) { mutableStateOf("Summarize current project goals, docs, and key decisions") }
     var simulatedPackage by remember(project.id) { mutableStateOf<ContextPackage?>(null) }
     var showCompiledPrompt by remember(project.id) { mutableStateOf(false) }
@@ -50,8 +52,10 @@ fun ProjectContextPanel(
     val instrTokens = (project.instructions.length / 4)
     val approvedMemories = projectMemories.filter { it.status == "APPROVED" }
     val indexedDocs = projectDocs.filter { it.extractedText.isNotBlank() }
+    val embeddedDocs = projectDocs.count { it.id in docEmbeddingSnapshot.indexedDocIds }
+    val embeddedChunks = projectDocs.sumOf { docEmbeddingSnapshot.chunkCountFor(it.id) }
 
-    LaunchedEffect(project.id, projectMemories.size, projectDocs.size, attachedDocIds, preferences.includeDocumentsInContext, preferences.includeGlobalMemoriesInContext) {
+    LaunchedEffect(project.id, projectMemories.size, projectDocs.size, attachedDocIds, preferences.includeDocumentsInContext, preferences.includeGlobalMemoriesInContext, docEmbeddingSnapshot.persistedAtMs) {
         simulatedPackage = viewModel.previewProjectContext(project.id, sampleQuery)
     }
 
@@ -62,7 +66,27 @@ fun ProjectContextPanel(
     ) {
         item {
             ArenaCard(containerColor = ArenaSecondarySurface) {
-                Text("Project Context Intelligence", style = MaterialTheme.typography.titleSmall, color = ArenaTextPrimary)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Project Context Intelligence", style = MaterialTheme.typography.titleSmall, color = ArenaTextPrimary)
+                    TextButton(
+                        onClick = { viewModel.rebuildDocumentSearchIndex() },
+                        enabled = !uiState.isReindexingDocs,
+                        modifier = Modifier.heightIn(min = 48.dp).testTag("project_reindex_embeddings_btn")
+                    ) {
+                        if (uiState.isReindexingDocs) {
+                            CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp, color = ArenaAccent)
+                            Spacer(modifier = Modifier.width(6.dp))
+                        } else {
+                            Icon(Icons.Outlined.Hub, contentDescription = null, modifier = Modifier.size(16.dp), tint = ArenaInfo)
+                            Spacer(modifier = Modifier.width(4.dp))
+                        }
+                        Text(if (uiState.isReindexingDocs) "Indexing…" else "Index Docs", color = ArenaInfo)
+                    }
+                }
                 Spacer(modifier = Modifier.height(6.dp))
                 Row(
                     modifier = Modifier.horizontalScroll(rememberScrollState()),
@@ -70,8 +94,9 @@ fun ProjectContextPanel(
                 ) {
                     StatusPill("~$instrTokens instr tok", ArenaAccent, ArenaAccentContainer)
                     StatusPill("${approvedMemories.size} memories", ArenaPurple, ArenaPurpleContainer)
-                    StatusPill("${indexedDocs.size}/${projectDocs.size} indexed docs", ArenaSuccess, ArenaSuccessContainer)
-                    StatusPill("${decisions.size} decisions", ArenaInfo, ArenaInfoContainer)
+                    StatusPill("${indexedDocs.size}/${projectDocs.size} extracted", ArenaSuccess, ArenaSuccessContainer)
+                    StatusPill("$embeddedDocs embedded • $embeddedChunks chunks", ArenaInfo, ArenaInfoContainer)
+                    StatusPill("${decisions.size} decisions", ArenaWarning, ArenaWarningContainer)
                 }
                 Spacer(modifier = Modifier.height(10.dp))
                 Row(

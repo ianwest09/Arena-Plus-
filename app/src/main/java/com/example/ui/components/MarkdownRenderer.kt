@@ -14,10 +14,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.CheckBox
 import androidx.compose.material.icons.outlined.CheckBoxOutlineBlank
-import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -28,7 +26,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
@@ -333,7 +330,6 @@ fun RichMarkdownView(
     isStreaming: Boolean = false,
     onNotify: ((String) -> Unit)? = null
 ) {
-    val context = LocalContext.current
     val blocks = remember(text) { parseMarkdownBlocks(text) }
 
     val cursorAlpha = if (isStreaming) {
@@ -351,67 +347,13 @@ fun RichMarkdownView(
         blocks.forEach { block ->
             when (block) {
                 is MarkdownBlock.Code -> {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(ArenaBackground)
-                            .border(1.dp, ArenaBorder, RoundedCornerShape(8.dp))
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .background(ArenaSecondarySurface)
-                                .padding(start = 12.dp, end = 4.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                Text(
-                                    text = block.language.ifBlank { "code" }.uppercase(),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = ArenaAccent
-                                )
-                                if (!block.isClosed && isStreaming) {
-                                    Text(
-                                        text = "streaming…",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = ArenaInfo
-                                    )
-                                }
-                            }
-                            IconButton(
-                                onClick = {
-                                    copyToClipboard(context, "Code", block.code)
-                                    onNotify?.invoke("Code copied")
-                                }
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Outlined.ContentCopy,
-                                    contentDescription = "Copy code",
-                                    tint = ArenaTextSecondary,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                            }
-                        }
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .horizontalScroll(rememberScrollState())
-                                .padding(12.dp)
-                        ) {
-                            Text(
-                                text = block.code,
-                                fontFamily = JetBrainsMonoFontFamily,
-                                fontSize = 12.5.sp,
-                                lineHeight = 18.sp,
-                                color = ArenaTextPrimary
-                            )
-                        }
-                    }
+                    HighlightedCodeBlockCard(
+                        language = block.language,
+                        code = block.code,
+                        isClosed = block.isClosed,
+                        isStreaming = isStreaming,
+                        onNotify = onNotify
+                    )
                 }
 
                 is MarkdownBlock.Table -> {

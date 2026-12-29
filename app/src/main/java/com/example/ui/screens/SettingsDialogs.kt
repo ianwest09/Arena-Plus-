@@ -56,7 +56,7 @@ fun ProviderEditorDialog(
             ) {
                 OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("Provider name") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                 Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    listOf("ARENA_API", "OPENAI_COMPATIBLE", "LOCAL_NETWORK", "FIREBASE_AI_LOGIC").forEach { t ->
+                    listOf("ARENA_API", "OPENAI_COMPATIBLE", "ANTHROPIC", "LOCAL_NETWORK", "FIREBASE_AI_LOGIC").forEach { t ->
                         FilterChip(
                             selected = type == t,
                             onClick = {
@@ -68,6 +68,17 @@ fun ProviderEditorDialog(
                                     if (modelId == "arena-auto" || modelId.isBlank()) {
                                         modelId = "gemini-4-hydrogen"
                                     }
+                                } else if (t == "ANTHROPIC") {
+                                    if (baseUrl.isBlank() || baseUrl.contains("arena.ai") || baseUrl.startsWith("firebase:")) {
+                                        baseUrl = "https://api.anthropic.com/v1"
+                                    }
+                                    if (modelId == "arena-auto" || modelId.startsWith("gemini") || modelId.isBlank()) {
+                                        modelId = "claude-sonnet-4-20250514"
+                                    }
+                                    temp = temp.coerceIn(0f, 1f)
+                                } else if (t == "OPENAI_COMPATIBLE" && baseUrl.startsWith("firebase:")) {
+                                    baseUrl = "https://api.openai.com/v1"
+                                    modelId = "gpt-4o-mini"
                                 }
                             },
                             label = { Text(t) }
@@ -81,7 +92,13 @@ fun ProviderEditorDialog(
                         color = ArenaAccent
                     )
                 } else {
-                    OutlinedTextField(value = baseUrl, onValueChange = { baseUrl = it }, label = { Text("Base URL (OpenAI-compatible)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(
+                        value = baseUrl,
+                        onValueChange = { baseUrl = it },
+                        label = { Text(if (type == "ANTHROPIC") "Base URL (Anthropic Messages API)" else "Base URL (OpenAI-compatible)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
                     OutlinedTextField(
                         value = apiKey,
                         onValueChange = { apiKey = it; if (it.isNotBlank()) clearKey = false },
@@ -102,10 +119,15 @@ fun ProviderEditorDialog(
                     OutlinedTextField(value = ctxWindow, onValueChange = { ctxWindow = it.filter(Char::isDigit) }, label = { Text("Context") }, singleLine = true, modifier = Modifier.weight(1f))
                     OutlinedTextField(value = maxOut, onValueChange = { maxOut = it.filter(Char::isDigit) }, label = { Text("Max out") }, singleLine = true, modifier = Modifier.weight(1f))
                 }
-                Text("Temperature: ${String.format("%.2f", temp)}", style = MaterialTheme.typography.labelSmall, color = ArenaTextSecondary)
-                Slider(value = temp, onValueChange = { temp = it }, valueRange = 0f..2f)
-                Text("Top-p: ${String.format("%.2f", topP)}", style = MaterialTheme.typography.labelSmall, color = ArenaTextSecondary)
-                Slider(value = topP, onValueChange = { topP = it }, valueRange = 0.1f..1f)
+                val tempRange = if (type == "ANTHROPIC") 0f..1f else 0f..2f
+                Text("Temperature: ${String.format("%.2f", temp.coerceIn(tempRange))}", style = MaterialTheme.typography.labelSmall, color = ArenaTextSecondary)
+                Slider(value = temp.coerceIn(tempRange), onValueChange = { temp = it }, valueRange = tempRange)
+                Text(
+                    if (type == "ANTHROPIC") "Top-p: auto (omitted on Anthropic requests)" else "Top-p: ${String.format("%.2f", topP)}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = ArenaTextSecondary
+                )
+                Slider(value = topP, onValueChange = { topP = it }, valueRange = 0.1f..1f, enabled = type != "ANTHROPIC")
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                     Text("SSE Streaming", style = MaterialTheme.typography.bodySmall, color = ArenaTextPrimary)
                     Switch(checked = streaming, onCheckedChange = { streaming = it })

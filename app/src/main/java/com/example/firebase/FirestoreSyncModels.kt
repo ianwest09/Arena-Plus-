@@ -127,3 +127,63 @@ data class CloudMessage(
         "updatedAt" to FieldValue.serverTimestamp()
     )
 }
+
+@Keep
+@IgnoreExtraProperties
+data class EncryptedVaultManifest(
+    @DocumentId val id: String = "",
+    val userId: String = "",
+    val label: String = "",
+    val scope: String = "BOTH",
+    val cryptoVersion: String = "ARENACLOUD_AES256GCM_V1",
+    val kdfIterations: Long = 100_000L,
+    val saltBase64: String = "",
+    val ivBase64: String = "",
+    val ciphertextSha256: String = "",
+    val aadHashHex: String = "",
+    val chunkCount: Long = 1L,
+    val encryptedBytesSize: Long = 0L,
+    val itemCount: Long = 0L,
+    val vectorDim: Long = 0L,
+    val hasVectors: Boolean = false,
+    val hasDocumentIndex: Boolean = false,
+    @ServerTimestamp val createdAt: Timestamp? = null,
+    @ServerTimestamp val updatedAt: Timestamp? = null
+) {
+    fun toCreateMap(uid: String): Map<String, Any> = mapOf(
+        "userId" to uid,
+        "label" to label.trim().take(80).ifBlank { "Encrypted Snapshot" },
+        "scope" to scope.takeIf { it in setOf("VECTORS", "DOCUMENT_INDEX", "BOTH") }.orEmpty().ifBlank { "BOTH" },
+        "cryptoVersion" to cryptoVersion,
+        "kdfIterations" to kdfIterations.coerceIn(50_000L, 500_000L),
+        "saltBase64" to saltBase64,
+        "ivBase64" to ivBase64,
+        "ciphertextSha256" to ciphertextSha256.lowercase(),
+        "aadHashHex" to aadHashHex.lowercase(),
+        "chunkCount" to chunkCount.coerceIn(1L, 60L),
+        "encryptedBytesSize" to encryptedBytesSize.coerceIn(16L, 15_000_000L),
+        "itemCount" to itemCount.coerceIn(0L, 20_000L),
+        "vectorDim" to vectorDim.coerceIn(0L, 4096L),
+        "hasVectors" to hasVectors,
+        "hasDocumentIndex" to hasDocumentIndex,
+        "createdAt" to FieldValue.serverTimestamp(),
+        "updatedAt" to FieldValue.serverTimestamp()
+    )
+}
+
+@Keep
+@IgnoreExtraProperties
+data class EncryptedVaultChunk(
+    @DocumentId val id: String = "",
+    val userId: String = "",
+    val chunkIndex: Long = 0L,
+    val dataBase64: String = "",
+    @ServerTimestamp val createdAt: Timestamp? = null
+) {
+    fun toCreateMap(uid: String): Map<String, Any> = mapOf(
+        "userId" to uid,
+        "chunkIndex" to chunkIndex.coerceIn(0L, 59L),
+        "dataBase64" to dataBase64,
+        "createdAt" to FieldValue.serverTimestamp()
+    )
+}

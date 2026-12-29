@@ -23,30 +23,49 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.local.DocumentEntity
 import com.example.data.local.PromptTemplateEntity
+import com.example.domain.DocumentSearchUtils
+import com.example.domain.PromptTemplateEngine
 import com.example.ui.ArenaViewModel
 import com.example.ui.components.*
 import com.example.ui.theme.*
+import kotlinx.coroutines.launch
 
 @Composable
 fun LibraryScreen(
     viewModel: ArenaViewModel,
     onImportDocumentRequest: () -> Unit,
-    modifier: Modifier = Modifier
+    onExportDocumentMarkdown: (com.example.domain.DocumentExportBundle) -> Unit,
+    modifier: Modifier = Modifier,
+    syncViewModel: com.example.firebase.FirestoreSyncViewModel? = null
 ) {
     val context = LocalContext.current
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val preferences by viewModel.preferences.collectAsStateWithLifecycle()
     val documents by viewModel.documents.collectAsStateWithLifecycle()
+    val searchResults by viewModel.documentSearchResults.collectAsStateWithLifecycle()
     val projects by viewModel.projects.collectAsStateWithLifecycle()
     val prompts by viewModel.promptTemplates.collectAsStateWithLifecycle()
+    val providers by viewModel.providers.collectAsStateWithLifecycle()
+    val isOnline by viewModel.isOnline.collectAsStateWithLifecycle()
+    val memories by viewModel.memories.collectAsStateWithLifecycle()
+    val docEmbeddingStats by viewModel.docEmbeddingStats.collectAsStateWithLifecycle()
+    val docEmbeddingSnapshot by viewModel.docEmbeddingSnapshot.collectAsStateWithLifecycle()
 
+    val scope = rememberCoroutineScope()
     var selectedTab by remember { mutableIntStateOf(0) } // 0=Documents, 1=Prompt Library
-    var search by remember { mutableStateOf("") }
-    var projectFilter by remember { mutableStateOf("ALL") } // "ALL", "UNASSIGNED", or projectId
     var viewingDocId by remember { mutableStateOf<String?>(null) }
     var showCreateTextDoc by remember { mutableStateOf(false) }
+    var showCloudVault by remember { mutableStateOf(false) }
     var showPromptEditor by remember { mutableStateOf(false) }
     var editingPrompt by remember { mutableStateOf<PromptTemplateEntity?>(null) }
+    var runningPrompt by remember { mutableStateOf<PromptTemplateEntity?>(null) }
+    var promptSearch by remember { mutableStateOf("") }
+    var promptCategoryFilter by remember { mutableStateOf("ALL") }
+
+    val search = uiState.documentSearchQuery
+    val projectFilter = uiState.documentProjectFilter
+    val formatFilter = uiState.documentFormatFilter
+    val searchTokens = remember(search) { DocumentSearchUtils.extractSearchTokens(search) }
 
     val projectMap = remember(projects) { projects.associateBy { it.id } }
     val viewingDoc = remember(documents, viewingDocId) {
@@ -54,21 +73,6 @@ fun LibraryScreen(
     }
 
     val totalIndexedBytes = remember(documents) { documents.sumOf { it.sizeBytes } }
-    val filteredDocs = remember(documents, search, projectFilter) {
-        documents.filter { doc ->
-            val projectMatch = when (projectFilter) {
-                "ALL" -> true
-                "UNASSIGNED" -> doc.projectId == null
-                else -> doc.projectId == projectFilter
-            }
-            val queryMatch = search.isBlank() ||
-                doc.title.contains(search, true) ||
-                doc.extractedText.contains(search, true) ||
-                doc.detectedDatesCsv.contains(search, true) ||
-                doc.extractedTablesText.contains(search, true)
-            projectMatch && queryMatch
-        }
-    }
 
     Box(modifier = modifier.fillMaxSize().background(ArenaBackground)) {
         Column(modifier = Modifier.fillMaxSize()) {
@@ -95,9 +99,9 @@ fun LibraryScreen(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Column(modifier = Modifier.weight(1f)) {
-                                    Text("Document Extraction & Context", style = MaterialTheme.typography.titleSmall, color = ArenaTextPrimary)
+                                    Text("Offline Extraction & Embedding Index", style = MaterialTheme.typography.titleSmall, color = ArenaTextPrimary)
                                     Text(
-                                        "${documents.size} indexed • ${formatBytes(totalIndexedBytes)} • ${uiState.attachedDocIds.size} pinned to chat",
+                                        "${uiState.ftsIndexedCount}/${documents.size} FTS4 • ${docEmbeddingStats.documentCount}/${documents.size} embedded (${docEmbeddingStats.chunkCount} chunks, ${docEmbeddingStats.dimensions}d)",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = ArenaTextSecondary
                                     )
@@ -110,7 +114,7 @@ fun LibraryScreen(
                             }
                             Text(
                                 text = if (preferences.includeDocumentsInContext) {
-                                    "Auto-context ON: matching extracted docs inject into AI prompts automatically."
+                                    "Auto-context ON: matching PDF, TXT & MD excerpts inject into AI prompts."
                                 } else {
                                     "Auto-context OFF: only explicitly pinned documents are injected."
                                 },
@@ -137,64 +141,229 @@ fun LibraryScreen(
                                     Text("Paste Note")
                                 }
                             }
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                val isAllSynced = uiState.ftsIndexedCount == documents.size &&
+                                    docEmbeddingStats.documentCount == documents.size
+                                StatusPill(
+                                    label = if (isAllSynced) "FTS4 + ${docEmbeddingStats.dimensions}d Synced" else "Index Needs Rebuild",
+                                    color = if (isAllSynced) ArenaSuccess else ArenaWarning,
+                                    backgroundColor = if (isAllSynced) ArenaSuccessContainer else ArenaWarningContainer,
+                                    icon = Icons.Outlined.Hub
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(2.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    if (syncViewModel != null) {
+                                        TextButton(
+                                            onClick = { showCloudVault = true },
+                                            modifier = Modifier.heightIn(min = 48.dp).testTag("library_cloud_vault_btn")
+                                        ) {
+                                            Icon(Icons.Rounded.EnhancedEncryption, contentDescription = null, modifier = Modifier.size(16.dp), tint = ArenaAccent)
+                                            Spacer(modifier = Modifier.width(4.dp))
+                                            Text("Vault", color = ArenaAccent)
+                                        }
+                                    }
+                                    TextButton(
+                                        onClick = { viewModel.rebuildDocumentSearchIndex() },
+                                        enabled = !uiState.isReindexingDocs,
+                                        modifier = Modifier.heightIn(min = 48.dp).testTag("library_reindex_btn")
+                                    ) {
+                                        if (uiState.isReindexingDocs) {
+                                            CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp, color = ArenaAccent)
+                                            Spacer(modifier = Modifier.width(6.dp))
+                                        } else {
+                                            Icon(Icons.Outlined.Refresh, contentDescription = null, modifier = Modifier.size(16.dp), tint = ArenaInfo)
+                                            Spacer(modifier = Modifier.width(4.dp))
+                                        }
+                                        Text(if (uiState.isReindexingDocs) "Indexing…" else "Re-index", color = ArenaInfo)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (uiState.attachedDocIds.isNotEmpty() || uiState.pinnedChunkKeys.isNotEmpty()) {
+                        item {
+                            ArenaCard(
+                                containerColor = ArenaAccentContainer.copy(alpha = 0.55f),
+                                borderColor = ArenaAccent.copy(alpha = 0.65f)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            "Grounded Multi-Provider Context Ready",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = ArenaAccent
+                                        )
+                                        Text(
+                                            "${uiState.attachedDocIds.size} pinned doc(s) • ${uiState.pinnedChunkKeys.size} exact chunk(s) will ground Gemini, OpenAI & Anthropic prompts.",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = ArenaTextPrimary
+                                        )
+                                    }
+                                    StatusPill(
+                                        "${uiState.attachedDocIds.size + uiState.pinnedChunkKeys.size}",
+                                        ArenaOnAccent,
+                                        ArenaAccent
+                                    )
+                                }
+                                Spacer(modifier = Modifier.height(6.dp))
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    OutlinedButton(
+                                        onClick = { viewModel.clearPinnedContext() },
+                                        modifier = Modifier.weight(1f).testTag("library_clear_pinned_btn")
+                                    ) {
+                                        Text("Clear")
+                                    }
+                                    Button(
+                                        onClick = {
+                                            viewModel.createNewConversation(
+                                                title = "Grounded Q&A (${uiState.pinnedChunkKeys.size} chunks)",
+                                                initialPrompt = "Answer based on the pinned document chunks and highlight key citations."
+                                            )
+                                        },
+                                        colors = ButtonDefaults.buttonColors(containerColor = ArenaAccent, contentColor = ArenaOnAccent),
+                                        modifier = Modifier.weight(1f).testTag("library_ask_grounded_btn")
+                                    ) {
+                                        Text("Ask AI")
+                                    }
+                                }
+                            }
                         }
                     }
                     item {
                         OutlinedTextField(
                             value = search,
-                            onValueChange = { search = it },
-                            placeholder = { Text("Search documents, extracted text, dates, tables…") },
+                            onValueChange = { viewModel.updateDocumentSearchQuery(it) },
+                            placeholder = { Text("Search PDF, TXT, MD text, dates, tables…") },
+                            leadingIcon = { Icon(Icons.Outlined.Search, contentDescription = null, tint = ArenaAccent) },
+                            trailingIcon = {
+                                if (search.isNotEmpty()) {
+                                    IconButton(
+                                        onClick = { viewModel.updateDocumentSearchQuery("") },
+                                        modifier = Modifier.testTag("library_search_clear_btn")
+                                    ) {
+                                        Icon(Icons.Outlined.Close, contentDescription = "Clear search", tint = ArenaTextSecondary)
+                                    }
+                                }
+                            },
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth().testTag("library_search_input"),
                             shape = RoundedCornerShape(8.dp)
                         )
                     }
-                    if (projects.isNotEmpty() || documents.isNotEmpty()) {
-                        item {
+                    item {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             Row(
                                 modifier = Modifier.horizontalScroll(rememberScrollState()),
                                 horizontalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
                                 FilterChip(
-                                    selected = projectFilter == "ALL",
-                                    onClick = { projectFilter = "ALL" },
-                                    label = { Text("All (${documents.size})") }
+                                    selected = uiState.useHybridDocSearch,
+                                    onClick = { viewModel.toggleHybridDocSearch() },
+                                    label = { Text(if (uiState.useHybridDocSearch) "Hybrid Embeddings ✓" else "FTS4 Only") },
+                                    leadingIcon = {
+                                        Icon(
+                                            Icons.Outlined.Hub,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(15.dp)
+                                        )
+                                    },
+                                    modifier = Modifier.testTag("library_hybrid_search_chip")
                                 )
-                                FilterChip(
-                                    selected = projectFilter == "UNASSIGNED",
-                                    onClick = { projectFilter = "UNASSIGNED" },
-                                    label = { Text("Global (${documents.count { it.projectId == null }})") }
-                                )
-                                projects.forEach { proj ->
-                                    val count = documents.count { it.projectId == proj.id }
+                                listOf("ALL" to "All Formats", "PDF" to "PDF", "TXT" to "TXT", "MD" to "MD", "OTHER" to "Other").forEach { (key, label) ->
+                                    val count = when (key) {
+                                        "ALL" -> documents.size
+                                        "PDF" -> documents.count { it.fileExtension.equals("pdf", true) }
+                                        "TXT" -> documents.count { it.fileExtension.equals("txt", true) }
+                                        "MD" -> documents.count { it.fileExtension.equals("md", true) || it.fileExtension.equals("markdown", true) }
+                                        else -> documents.count { it.fileExtension.lowercase() !in setOf("pdf", "txt", "md", "markdown") }
+                                    }
                                     FilterChip(
-                                        selected = projectFilter == proj.id,
-                                        onClick = { projectFilter = proj.id },
-                                        label = { Text("${proj.name} ($count)") }
+                                        selected = formatFilter == key,
+                                        onClick = { viewModel.updateDocumentFormatFilter(key) },
+                                        label = { Text("$label ($count)") },
+                                        modifier = Modifier.testTag("library_format_chip_${key.lowercase()}")
                                     )
+                                }
+                            }
+                            if (projects.isNotEmpty()) {
+                                Row(
+                                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    FilterChip(
+                                        selected = projectFilter == "ALL",
+                                        onClick = { viewModel.updateDocumentProjectFilter("ALL") },
+                                        label = { Text("All Projects") }
+                                    )
+                                    FilterChip(
+                                        selected = projectFilter == "UNASSIGNED",
+                                        onClick = { viewModel.updateDocumentProjectFilter("UNASSIGNED") },
+                                        label = { Text("Global (${documents.count { it.projectId == null }})") }
+                                    )
+                                    projects.forEach { proj ->
+                                        val count = documents.count { it.projectId == proj.id }
+                                        FilterChip(
+                                            selected = projectFilter == proj.id,
+                                            onClick = { viewModel.updateDocumentProjectFilter(proj.id) },
+                                            label = { Text("${proj.name} ($count)") }
+                                        )
+                                    }
                                 }
                             }
                         }
                     }
-                    if (filteredDocs.isEmpty()) {
+                    if (search.isNotBlank()) {
+                        item {
+                            val modeLabel = if (uiState.useHybridDocSearch) "Hybrid FTS4 + 128d embeddings" else "FTS4"
+                            Text(
+                                text = "${searchResults.size} offline $modeLabel match(es) for \"${search.trim()}\"",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = ArenaAccent,
+                                modifier = Modifier.padding(horizontal = 4.dp)
+                            )
+                        }
+                    }
+                    if (searchResults.isEmpty()) {
                         item {
                             EmptyStatePanel(
                                 icon = Icons.Outlined.Description,
-                                title = "No matching documents",
-                                description = "Upload TXT, MD, CSV, JSON, DOCX, XLSX, PDF, or images via Android Storage Access Framework, or paste structured notes directly.",
-                                actionLabel = "Upload document",
-                                onAction = onImportDocumentRequest
+                                title = if (search.isNotBlank()) "No offline matches" else "No matching documents",
+                                description = if (search.isNotBlank()) {
+                                    "Try fewer words, check the selected format chip, or tap Re-index to rebuild the offline FTS4 search index."
+                                } else {
+                                    "Upload PDF, TXT, MD, CSV, JSON, DOCX, or XLSX files via Android Storage Access Framework, or paste notes directly."
+                                },
+                                actionLabel = if (search.isNotBlank()) "Clear search" else "Upload document",
+                                onAction = {
+                                    if (search.isNotBlank()) viewModel.updateDocumentSearchQuery("")
+                                    else onImportDocumentRequest()
+                                }
                             )
                         }
                     } else {
-                        items(filteredDocs, key = { it.id }) { doc ->
+                        items(searchResults, key = { it.document.id }) { result ->
+                            val doc = result.document
                             val isAttached = doc.id in uiState.attachedDocIds
+                            val pinnedChunkCount = uiState.pinnedChunkKeys.count { it.startsWith("${doc.id}::") }
                             val linkedProject = doc.projectId?.let { projectMap[it]?.name }
                             val wordCount = doc.extractedText.split(Regex("\\s+")).count { it.isNotBlank() }
+                            val embeddedChunks = docEmbeddingSnapshot.chunkCountFor(doc.id)
+                            val isEmbedded = doc.id in docEmbeddingStats.indexedDocIds
 
                             ArenaCard(
                                 onClick = { viewingDocId = doc.id },
-                                borderColor = if (isAttached) ArenaAccent else ArenaBorder
+                                borderColor = if (isAttached || pinnedChunkCount > 0) ArenaAccent else ArenaBorder
                             ) {
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
@@ -208,6 +377,8 @@ fun LibraryScreen(
                                                 append(doc.fileExtension.uppercase())
                                                 append(" • ${formatBytes(doc.sizeBytes)}")
                                                 if (wordCount > 0) append(" • $wordCount words")
+                                                if (embeddedChunks > 0) append(" • $embeddedChunks vec")
+                                                if (pinnedChunkCount > 0) append(" • $pinnedChunkCount pinned")
                                                 if (linkedProject != null) append(" • $linkedProject")
                                             },
                                             style = MaterialTheme.typography.labelSmall,
@@ -217,13 +388,47 @@ fun LibraryScreen(
                                         )
                                     }
                                     StatusPill(
-                                        if (doc.extractedText.isNotBlank()) "Indexed" else "Stored",
+                                        when {
+                                            doc.extractedText.isNotBlank() && isEmbedded -> "Embedded"
+                                            doc.extractedText.isNotBlank() -> "Indexed"
+                                            else -> "Stored"
+                                        },
                                         if (doc.extractedText.isNotBlank()) ArenaSuccess else ArenaWarning,
                                         if (doc.extractedText.isNotBlank()) ArenaSuccessContainer else ArenaWarningContainer
                                     )
                                 }
-                                Spacer(modifier = Modifier.height(6.dp))
-                                Text(doc.extractionNote, style = MaterialTheme.typography.labelSmall, color = ArenaTextTertiary)
+                                if (search.isNotBlank() && result.snippet.isNotBlank()) {
+                                    Spacer(modifier = Modifier.height(6.dp))
+                                    Surface(
+                                        color = ArenaBackground,
+                                        shape = RoundedCornerShape(6.dp),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Column(modifier = Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                            val vecPct = (result.semanticScore * 100f).toInt().coerceIn(0, 100)
+                                            Text(
+                                                buildString {
+                                                    append(result.retrievalSource)
+                                                    if (result.matchCount > 0) append(" • ${result.matchCount} hit(s)")
+                                                    if (vecPct > 0) append(" • $vecPct% vec")
+                                                    if (result.matchedField.isNotBlank()) append(" • ${result.matchedField}")
+                                                },
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = ArenaInfo
+                                            )
+                                            Text(
+                                                text = highlightSearchSnippet(result.snippet, searchTokens),
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = ArenaTextSecondary,
+                                                maxLines = 3,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    }
+                                } else {
+                                    Spacer(modifier = Modifier.height(6.dp))
+                                    Text(doc.extractionNote, style = MaterialTheme.typography.labelSmall, color = ArenaTextTertiary)
+                                }
                                 if (doc.detectedDatesCsv.isNotBlank()) {
                                     Spacer(modifier = Modifier.height(4.dp))
                                     Text("Dates: ${doc.detectedDatesCsv}", style = MaterialTheme.typography.labelSmall, color = ArenaInfo, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -272,34 +477,113 @@ fun LibraryScreen(
                     item { Spacer(modifier = Modifier.height(72.dp)) }
                 }
             } else {
+                val categories = remember(prompts) {
+                    listOf("ALL") + prompts.map { it.category }.distinct().sorted()
+                }
+                val filteredPrompts = remember(prompts, promptSearch, promptCategoryFilter) {
+                    prompts.filter { tpl ->
+                        val catOk = promptCategoryFilter == "ALL" || tpl.category.equals(promptCategoryFilter, true)
+                        val qOk = promptSearch.isBlank() ||
+                            tpl.title.contains(promptSearch, true) ||
+                            tpl.body.contains(promptSearch, true) ||
+                            tpl.tagsCsv.contains(promptSearch, true)
+                        catOk && qOk
+                    }
+                }
                 LazyColumn(
                     modifier = Modifier.weight(1f).fillMaxWidth(),
                     contentPadding = PaddingValues(16.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    if (prompts.isEmpty()) {
+                    item {
+                        ArenaCard(containerColor = ArenaSecondarySurface) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text("Benchmark Prompt Templates", style = MaterialTheme.typography.titleSmall, color = ArenaTextPrimary)
+                                    Text("Insert {{variables}} and launch side-by-side across Gemini, OpenAI & Anthropic.", style = MaterialTheme.typography.labelSmall, color = ArenaTextSecondary)
+                                }
+                                TextButton(
+                                    onClick = { viewModel.restoreStarterTemplates() },
+                                    modifier = Modifier.testTag("tpl_load_starters_btn")
+                                ) { Text("Starters", color = ArenaInfo) }
+                            }
+                            Spacer(modifier = Modifier.height(6.dp))
+                            OutlinedTextField(
+                                value = promptSearch,
+                                onValueChange = { promptSearch = it },
+                                placeholder = { Text("Filter templates & {{variables}}…") },
+                                leadingIcon = { Icon(Icons.Outlined.Search, contentDescription = null, tint = ArenaAccent) },
+                                singleLine = true,
+                                shape = RoundedCornerShape(8.dp),
+                                modifier = Modifier.fillMaxWidth().testTag("tpl_search_input")
+                            )
+                        }
+                    }
+                    if (categories.size > 1) {
+                        item {
+                            Row(
+                                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                categories.forEach { cat ->
+                                    FilterChip(
+                                        selected = promptCategoryFilter == cat,
+                                        onClick = { promptCategoryFilter = cat },
+                                        label = { Text(if (cat == "ALL") "All" else cat) }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    if (filteredPrompts.isEmpty()) {
                         item {
                             EmptyStatePanel(
                                 icon = Icons.Outlined.AutoStories,
-                                title = "Prompt Library is empty",
-                                description = "Save reusable, versioned prompts for costing reviews, tech packs, research audits, or code reviews.",
-                                actionLabel = "New prompt",
-                                onAction = { editingPrompt = null; showPromptEditor = true }
+                                title = "No matching templates",
+                                description = "Create customizable prompts with {{variable}} placeholders for quick multi-provider benchmarking, or load starter templates.",
+                                actionLabel = "Load starters",
+                                onAction = { viewModel.restoreStarterTemplates() }
                             )
                         }
                     } else {
-                        items(prompts, key = { it.id }) { tpl ->
-                            ArenaCard {
+                        items(filteredPrompts, key = { it.id }) { tpl ->
+                            val vars = remember(tpl.body) { PromptTemplateEngine.extractVariables(tpl.body) }
+                            ArenaCard(onClick = { runningPrompt = tpl }) {
                                 Row(horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
                                     Text(tpl.title, style = MaterialTheme.typography.titleSmall, color = ArenaTextPrimary, modifier = Modifier.weight(1f))
                                     StatusPill("v${tpl.version}", ArenaInfo, ArenaInfoContainer)
                                 }
                                 Text(tpl.category, style = MaterialTheme.typography.labelSmall, color = ArenaAccent)
+                                if (vars.isNotEmpty()) {
+                                    Spacer(modifier = Modifier.height(6.dp))
+                                    Row(
+                                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        vars.forEach { v ->
+                                            StatusPill("{{${v.name}}}", ArenaPurple, ArenaPurpleContainer)
+                                        }
+                                    }
+                                }
+                                Spacer(modifier = Modifier.height(6.dp))
+                                Text(tpl.body, style = MaterialTheme.typography.bodySmall, color = ArenaTextSecondary, maxLines = 3, overflow = TextOverflow.Ellipsis)
                                 Spacer(modifier = Modifier.height(4.dp))
-                                Text(tpl.body, style = MaterialTheme.typography.bodySmall, color = ArenaTextSecondary, maxLines = 4, overflow = TextOverflow.Ellipsis)
-                                Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
-                                    TextButton(onClick = { viewModel.createNewConversation(title = tpl.title, initialPrompt = tpl.body) }) {
-                                        Text("Use in Chat", color = ArenaAccent)
+                                Row(
+                                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    FilledTonalButton(
+                                        onClick = { runningPrompt = tpl },
+                                        modifier = Modifier.heightIn(min = 48.dp).testTag("tpl_benchmark_btn_${tpl.id}")
+                                    ) {
+                                        Icon(Icons.Rounded.ViewColumn, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text(if (vars.isNotEmpty()) "Fill & Benchmark" else "Benchmark")
                                     }
                                     TextButton(onClick = {
                                         copyToClipboard(context, tpl.title, tpl.body)
@@ -359,7 +643,20 @@ fun LibraryScreen(
                 viewingDocId = null
             },
             onNotify = { viewModel.postMessage(it) },
-            onDismiss = { viewingDocId = null }
+            onDismiss = { viewingDocId = null },
+            initialSearchQuery = search,
+            pinnedChunkKeys = uiState.pinnedChunkKeys,
+            onTogglePinChunk = { key -> viewModel.togglePinChunk(key) },
+            onSaveChunkToMemory = { chunk -> viewModel.saveDocumentChunkToMemory(doc, chunk) },
+            onExportMarkdown = {
+                scope.launch {
+                    val bundle = viewModel.buildDocumentExportBundle(doc.id)
+                    if (bundle != null) {
+                        onExportDocumentMarkdown(bundle)
+                        viewingDocId = null
+                    }
+                }
+            }
         )
     }
 
@@ -376,34 +673,44 @@ fun LibraryScreen(
     }
 
     if (showPromptEditor) {
-        var title by remember { mutableStateOf(editingPrompt?.title.orEmpty()) }
-        var cat by remember { mutableStateOf(editingPrompt?.category ?: "General") }
-        var body by remember { mutableStateOf(editingPrompt?.body.orEmpty()) }
-        var tags by remember { mutableStateOf(editingPrompt?.tagsCsv.orEmpty()) }
+        PromptTemplateEditorDialog(
+            editingPrompt = editingPrompt,
+            onSave = { title, cat, body, tags ->
+                viewModel.savePromptTemplate(editingPrompt, title, cat, body, tags)
+                showPromptEditor = false
+            },
+            onDismiss = { showPromptEditor = false }
+        )
+    }
 
-        AlertDialog(
-            onDismissRequest = { showPromptEditor = false },
-            containerColor = ArenaPrimarySurface,
-            title = { Text(if (editingPrompt == null) "New Prompt Template" else "Edit Prompt (new version)", color = ArenaTextPrimary) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(value = title, onValueChange = { title = it }, label = { Text("Title") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                    OutlinedTextField(value = cat, onValueChange = { cat = it }, label = { Text("Category") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                    OutlinedTextField(value = body, onValueChange = { body = it }, label = { Text("Prompt text") }, minLines = 4, modifier = Modifier.fillMaxWidth())
-                    OutlinedTextField(value = tags, onValueChange = { tags = it }, label = { Text("Tags") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                }
+    runningPrompt?.let { tpl ->
+        PromptTemplateRunnerDialog(
+            template = tpl,
+            providers = providers,
+            initialContenders = uiState.arenaContenders,
+            onRunSingle = { title, rendered ->
+                viewModel.createNewConversation(title = title, initialPrompt = rendered)
+                runningPrompt = null
             },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        if (title.isNotBlank() && body.isNotBlank()) viewModel.savePromptTemplate(editingPrompt, title, cat, body, tags)
-                        showPromptEditor = false
-                    },
-                    enabled = title.isNotBlank() && body.isNotBlank(),
-                    colors = ButtonDefaults.buttonColors(containerColor = ArenaAccent, contentColor = ArenaOnAccent)
-                ) { Text("Save") }
+            onRunArenaBenchmark = { title, rendered, contenders ->
+                viewModel.launchArenaBenchmark(title, rendered, contenders)
+                runningPrompt = null
             },
-            dismissButton = { TextButton(onClick = { showPromptEditor = false }) { Text("Cancel") } }
+            onDismiss = { runningPrompt = null }
+        )
+    }
+
+    if (showCloudVault && syncViewModel != null) {
+        EncryptedCloudVaultDialog(
+            syncViewModel = syncViewModel,
+            isOnline = isOnline,
+            localMemoryCount = memories.size,
+            localDocumentCount = documents.size,
+            initialScope = com.example.domain.VaultExportScope.DOCUMENT_INDEX,
+            initialTab = 0,
+            onRestored = { viewModel.refreshAfterVaultRestore() },
+            onPostMessage = { viewModel.postMessage(it) },
+            onDismiss = { showCloudVault = false }
         )
     }
 }

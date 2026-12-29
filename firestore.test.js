@@ -197,3 +197,97 @@ test("Security bounds: reject cross-user access, ghost fields, @DocumentId 'id',
     })
   );
 });
+
+test("Encrypted vaults: owner create/list/read/rename/delete and security denials", async () => {
+  const unauthDb = testEnv.unauthenticatedContext().firestore();
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const past = new Date(Date.now() - 5000);
+  const sha = "a".repeat(64);
+  const aad = "b".repeat(64);
+
+  const validManifest = {
+    userId: ALICE_UID,
+    label: "Weekly Vector Backup",
+    scope: "BOTH",
+    cryptoVersion: "ARENACLOUD_AES256GCM_V1",
+    kdfIterations: 100000,
+    saltBase64: "AAAAAAAAAAAAAAAAAAAAAA==",
+    ivBase64: "AAAAAAAAAAAAAAAA",
+    ciphertextSha256: sha,
+    aadHashHex: aad,
+    chunkCount: 1,
+    encryptedBytesSize: 256,
+    itemCount: 4,
+    vectorDim: 128,
+    hasVectors: true,
+    hasDocumentIndex: true,
+    createdAt: past,
+    updatedAt: past,
+  };
+
+  const validChunk = {
+    userId: ALICE_UID,
+    chunkIndex: 0,
+    dataBase64: "Y2lwaGVydGV4dA==",
+    createdAt: past,
+  };
+
+  const vaultRef = aliceDb.collection("users").doc(ALICE_UID).collection("encrypted_vaults").doc("vault_1");
+  const chunkRef = vaultRef.collection("chunks").doc("chunk_0");
+
+  await assertSucceeds(vaultRef.set(validManifest));
+  await assertSucceeds(chunkRef.set(validChunk));
+  await assertSucceeds(aliceDb.collection("users").doc(ALICE_UID).collection("encrypted_vaults").get());
+  await assertSucceeds(vaultRef.collection("chunks").get());
+
+  // Owner can rename label only
+  await assertSucceeds(
+    vaultRef.update({
+      label: "Renamed Snapshot",
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+
+  // Manifest crypto metadata is immutable
+  await assertFails(
+    vaultRef.update({
+      ciphertextSha256: "c".repeat(64),
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+
+  // Encrypted chunks are immutable (no update allowed)
+  await assertFails(chunkRef.update({ dataBase64: "dGFtcGVyZWQ=" }));
+
+  // Unauthenticated & cross-user access denied
+  await assertFails(unauthDb.collection("users").doc(ALICE_UID).collection("encrypted_vaults").get());
+  await assertFails(bobDb.collection("users").doc(ALICE_UID).collection("encrypted_vaults").get());
+  await assertFails(bobDb.collection("users").doc(ALICE_UID).collection("encrypted_vaults").doc("vault_1").collection("chunks").doc("chunk_0").get());
+  await assertFails(bobDb.collection("users").doc(ALICE_UID).collection("encrypted_vaults").doc("vault_1").delete());
+
+  // Reject invalid crypto version, future timestamp, and extra ghost fields
+  await assertFails(
+    aliceDb.collection("users").doc(ALICE_UID).collection("encrypted_vaults").doc("vault_bad").set({
+      ...validManifest,
+      cryptoVersion: "PLAINTEXT",
+    })
+  );
+  await assertFails(
+    aliceDb.collection("users").doc(ALICE_UID).collection("encrypted_vaults").doc("vault_ghost").set({
+      ...validManifest,
+      id: "vault_ghost",
+    })
+  );
+  await assertFails(
+    aliceDb.collection("users").doc(ALICE_UID).collection("encrypted_vaults").doc("vault_future").set({
+      ...validManifest,
+      createdAt: new Date(Date.now() + 60000),
+    })
+  );
+
+  // Owner can delete chunk then manifest
+  await assertSucceeds(chunkRef.delete());
+  await assertSucceeds(vaultRef.delete());
+});
+

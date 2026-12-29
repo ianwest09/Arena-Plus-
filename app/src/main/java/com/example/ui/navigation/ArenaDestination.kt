@@ -18,5 +18,9 @@ enum class ArenaDestination(
     MEMORY("memory", "Memory", Icons.Outlined.Psychology, Icons.Rounded.Psychology),
     LIBRARY("library", "Library", Icons.Outlined.Description, Icons.Rounded.Description),
     AGENTS("agents", "Agents", Icons.Outlined.SmartToy, Icons.Rounded.SmartToy),
+    TASK_RUNNER("task_runner", "Task Runner", Icons.Outlined.AutoMode, Icons.Rounded.AutoMode),
+    ROUTING("routing", "Routing", Icons.Outlined.AltRoute, Icons.Rounded.AltRoute),
+    ARENA_WEB("arena_web", "Arena.ai Free", Icons.Outlined.Public, Icons.Rounded.Public),
+    USAGE("usage", "Usage & Cost", Icons.Outlined.Analytics, Icons.Rounded.Analytics),
     SETTINGS("settings", "Settings", Icons.Outlined.Settings, Icons.Rounded.Settings)
 }

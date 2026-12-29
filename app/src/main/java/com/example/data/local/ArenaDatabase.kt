@@ -15,6 +15,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         MessageEntity::class,
         MemoryEntity::class,
         DocumentEntity::class,
+        DocumentFtsEntity::class,
         ResearchItemEntity::class,
         AgentEntity::class,
         TaskEntity::class,
@@ -24,7 +25,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         KnowledgeEdgeEntity::class,
         LocalModelCatalogEntity::class
     ],
-    version = 2,
+    version = 4,
     exportSchema = false
 )
 abstract class ArenaDatabase : RoomDatabase() {
@@ -34,6 +35,7 @@ abstract class ArenaDatabase : RoomDatabase() {
     abstract fun messageDao(): MessageDao
     abstract fun memoryDao(): MemoryDao
     abstract fun documentDao(): DocumentDao
+    abstract fun documentFtsDao(): DocumentFtsDao
     abstract fun researchDao(): ResearchDao
     abstract fun agentDao(): AgentDao
     abstract fun taskDao(): TaskDao
@@ -55,6 +57,33 @@ abstract class ArenaDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "CREATE VIRTUAL TABLE IF NOT EXISTS `documents_fts` USING FTS4(" +
+                        "`documentId` TEXT NOT NULL, " +
+                        "`title` TEXT NOT NULL, " +
+                        "`fileExtension` TEXT NOT NULL, " +
+                        "`extractedText` TEXT NOT NULL, " +
+                        "`summary` TEXT NOT NULL, " +
+                        "`detectedDatesCsv` TEXT NOT NULL, " +
+                        "`extractedTablesText` TEXT NOT NULL" +
+                        ")"
+                )
+                db.execSQL(
+                    "INSERT INTO `documents_fts`(`documentId`, `title`, `fileExtension`, `extractedText`, `summary`, `detectedDatesCsv`, `extractedTablesText`) " +
+                        "SELECT `id`, `title`, `fileExtension`, `extractedText`, `summary`, `detectedDatesCsv`, `extractedTablesText` FROM `documents`"
+                )
+            }
+        }
+
+        val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE conversations ADD COLUMN categoryLabel TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE conversations ADD COLUMN colorLabelHex TEXT NOT NULL DEFAULT ''")
+            }
+        }
+
         fun getInstance(context: Context): ArenaDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -62,7 +91,7 @@ abstract class ArenaDatabase : RoomDatabase() {
                     ArenaDatabase::class.java,
                     "arena_studio.db"
                 )
-                    .addMigrations(MIGRATION_1_2)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
                     .fallbackToDestructiveMigration(dropAllTables = false)
                     .build()
                     .also { INSTANCE = it }
@@ -86,7 +115,7 @@ object DefaultCatalogSeeds {
             topP = 0.95f,
             streamingEnabled = true,
             isActive = true,
-            lastStatus = "API key required"
+            lastStatus = "Free via Arena.ai Hub (key for API gateway)"
         ),
         ProviderEntity(
             id = "prov_firebase_ai",
@@ -127,6 +156,21 @@ object DefaultCatalogSeeds {
             availableModelsCsv = "gpt-4o-mini,gpt-4o",
             contextWindow = 128000,
             maxOutputTokens = 4096,
+            temperature = 0.7f,
+            topP = 0.95f,
+            streamingEnabled = true,
+            isActive = false,
+            lastStatus = "API key required"
+        ),
+        ProviderEntity(
+            id = "prov_anthropic",
+            name = "Anthropic Claude",
+            providerType = "ANTHROPIC",
+            baseUrl = "https://api.anthropic.com/v1",
+            modelId = "claude-sonnet-4-20250514",
+            availableModelsCsv = "claude-sonnet-4-20250514,claude-3-5-sonnet-latest,claude-3-5-haiku-latest",
+            contextWindow = 200000,
+            maxOutputTokens = 8192,
             temperature = 0.7f,
             topP = 0.95f,
             streamingEnabled = true,

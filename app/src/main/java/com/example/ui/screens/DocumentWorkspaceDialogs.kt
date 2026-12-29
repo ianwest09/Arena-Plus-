@@ -17,10 +17,16 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.data.local.DocumentEntity
 import com.example.data.local.ProjectEntity
+import com.example.domain.DocumentChunk
+import com.example.domain.DocumentChunker
+import com.example.domain.DocumentSearchUtils
 import com.example.ui.components.StatusPill
 import com.example.ui.components.copyToClipboard
 import com.example.ui.components.formatBytes
@@ -38,12 +44,38 @@ fun DocumentExtractionDialog(
     onAskAi: () -> Unit,
     onSpeechify: () -> Unit,
     onNotify: (String) -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    initialSearchQuery: String = "",
+    pinnedChunkKeys: Set<String> = emptySet(),
+    onTogglePinChunk: (String) -> Unit = {},
+    onSaveChunkToMemory: (DocumentChunk) -> Unit = {},
+    onExportMarkdown: () -> Unit = {}
 ) {
     val context = LocalContext.current
-    var selectedTab by remember(doc.id) { mutableIntStateOf(0) } // 0=Text, 1=Dates & Tables, 2=Context
+    var selectedTab by remember(doc.id) { mutableIntStateOf(0) } // 0=Text, 1=Chunks, 2=Dates & Tables, 3=Context
     var isEditingText by remember(doc.id) { mutableStateOf(false) }
     var draftText by remember(doc.id, doc.extractedText) { mutableStateOf(doc.extractedText) }
+    var showInDocSearch by remember(doc.id, initialSearchQuery) { mutableStateOf(initialSearchQuery.isNotBlank()) }
+    var inDocSearch by remember(doc.id, initialSearchQuery) { mutableStateOf(initialSearchQuery) }
+    var chunkSize by remember(doc.id) { mutableIntStateOf(800) }
+    var chunkOverlap by remember(doc.id) { mutableIntStateOf(100) }
+    var chunkQuery by remember(doc.id, initialSearchQuery) { mutableStateOf(initialSearchQuery) }
+    val searchTokens = remember(inDocSearch) { DocumentSearchUtils.extractSearchTokens(inDocSearch) }
+    val extractedChunks = remember(doc.id, doc.extractedText, doc.summary, chunkSize, chunkOverlap) {
+        DocumentChunker.splitIntoChunks(
+            documentId = doc.id,
+            rawText = doc.extractedText.ifBlank { doc.summary },
+            chunkSize = chunkSize,
+            overlap = chunkOverlap
+        )
+    }
+    val rankedChunks = remember(extractedChunks, chunkQuery) {
+        if (chunkQuery.isBlank()) {
+            extractedChunks.map { com.example.domain.ScoredDocumentChunk(it, 0f, emptyList()) }
+        } else {
+            DocumentChunker.rankChunksForQuery(chunkQuery, extractedChunks, topK = extractedChunks.size.coerceAtLeast(1))
+        }
+    }
 
     val wordCount = remember(doc.extractedText) {
         doc.extractedText.split(Regex("\\s+")).count { it.isNotBlank() }
@@ -81,9 +113,10 @@ fun DocumentExtractionDialog(
                     contentColor = ArenaAccent,
                     modifier = Modifier.clip(RoundedCornerShape(8.dp))
                 ) {
-                    Tab(selected = selectedTab == 0, onClick = { selectedTab = 0 }, text = { Text("Text") })
-                    Tab(selected = selectedTab == 1, onClick = { selectedTab = 1 }, text = { Text("Data") })
-                    Tab(selected = selectedTab == 2, onClick = { selectedTab = 2 }, text = { Text("Context") })
+                    Tab(selected = selectedTab == 0, onClick = { selectedTab = 0 }, text = { Text("Text", maxLines = 1) })
+                    Tab(selected = selectedTab == 1, onClick = { selectedTab = 1 }, text = { Text("Chunks", maxLines = 1) }, modifier = Modifier.testTag("doc_tab_chunks"))
+                    Tab(selected = selectedTab == 2, onClick = { selectedTab = 2 }, text = { Text("Data", maxLines = 1) })
+                    Tab(selected = selectedTab == 3, onClick = { selectedTab = 3 }, text = { Text("Context", maxLines = 1) })
                 }
 
                 when (selectedTab) {
@@ -95,7 +128,10 @@ fun DocumentExtractionDialog(
                             verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             Text(doc.extractionNote, style = MaterialTheme.typography.labelSmall, color = ArenaInfo)
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Row(
+                                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
                                 OutlinedButton(
                                     onClick = {
                                         copyToClipboard(context, doc.title, doc.extractedText.ifBlank { doc.summary })
@@ -105,6 +141,16 @@ fun DocumentExtractionDialog(
                                     Icon(Icons.Outlined.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
                                     Spacer(modifier = Modifier.width(6.dp))
                                     Text("Copy")
+                                }
+                                OutlinedButton(onClick = onExportMarkdown) {
+                                    Icon(Icons.Outlined.FileDownload, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Export .md")
+                                }
+                                OutlinedButton(onClick = { showInDocSearch = !showInDocSearch }) {
+                                    Icon(Icons.Outlined.Search, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(if (showInDocSearch) "Hide Find" else "Find")
                                 }
                                 OutlinedButton(onClick = { isEditingText = !isEditingText }) {
                                     Icon(Icons.Outlined.Edit, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -134,6 +180,49 @@ fun DocumentExtractionDialog(
                                     Text("Save & Re-index")
                                 }
                             } else {
+                                if (showInDocSearch) {
+                                    OutlinedTextField(
+                                        value = inDocSearch,
+                                        onValueChange = { inDocSearch = it },
+                                        placeholder = { Text("Highlight term in document…") },
+                                        leadingIcon = { Icon(Icons.Outlined.Search, contentDescription = null, modifier = Modifier.size(18.dp), tint = ArenaAccent) },
+                                        trailingIcon = {
+                                            if (inDocSearch.isNotEmpty()) {
+                                                IconButton(onClick = { inDocSearch = "" }) {
+                                                    Icon(Icons.Outlined.Close, contentDescription = "Clear highlight", modifier = Modifier.size(18.dp))
+                                                }
+                                            }
+                                        },
+                                        singleLine = true,
+                                        shape = RoundedCornerShape(8.dp),
+                                        modifier = Modifier.fillMaxWidth().testTag("doc_in_text_search")
+                                    )
+                                }
+                                val bodyText = doc.extractedText.ifBlank { doc.summary }
+                                val matchCount = remember(bodyText, searchTokens) {
+                                    if (searchTokens.isEmpty()) 0
+                                    else {
+                                        val lower = bodyText.lowercase()
+                                        searchTokens.sumOf { token ->
+                                            var c = 0
+                                            var idx = 0
+                                            while (idx >= 0) {
+                                                val found = lower.indexOf(token, idx)
+                                                if (found < 0) break
+                                                c++
+                                                idx = found + token.length
+                                            }
+                                            c
+                                        }
+                                    }
+                                }
+                                if (searchTokens.isNotEmpty()) {
+                                    Text(
+                                        "$matchCount highlight match(es) in preview",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (matchCount > 0) ArenaAccent else ArenaTextTertiary
+                                    )
+                                }
                                 Box(
                                     modifier = Modifier
                                         .fillMaxWidth()
@@ -143,7 +232,7 @@ fun DocumentExtractionDialog(
                                         .padding(10.dp)
                                 ) {
                                     Text(
-                                        text = doc.extractedText.ifBlank { doc.summary },
+                                        text = highlightSearchSnippet(bodyText, searchTokens),
                                         style = MaterialTheme.typography.bodySmall,
                                         color = ArenaTextSecondary
                                     )
@@ -152,6 +241,125 @@ fun DocumentExtractionDialog(
                         }
                     }
                     1 -> {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f, fill = false)
+                                .verticalScroll(rememberScrollState()),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            val pinnedForThisDoc = pinnedChunkKeys.count { it.startsWith("${doc.id}::") }
+                            Text(
+                                "${extractedChunks.size} chunk(s) • $pinnedForThisDoc pinned for multi-provider prompts",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = ArenaAccent
+                            )
+                            Row(
+                                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text("Size:", style = MaterialTheme.typography.labelSmall, color = ArenaTextSecondary)
+                                listOf(400, 800, 1200, 1600).forEach { sz ->
+                                    FilterChip(
+                                        selected = chunkSize == sz,
+                                        onClick = { chunkSize = sz },
+                                        label = { Text("$sz") }
+                                    )
+                                }
+                            }
+                            Row(
+                                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text("Overlap:", style = MaterialTheme.typography.labelSmall, color = ArenaTextSecondary)
+                                listOf(0, 100, 200).forEach { ov ->
+                                    FilterChip(
+                                        selected = chunkOverlap == ov,
+                                        onClick = { chunkOverlap = ov },
+                                        label = { Text("$ov") }
+                                    )
+                                }
+                            }
+                            OutlinedTextField(
+                                value = chunkQuery,
+                                onValueChange = { chunkQuery = it },
+                                placeholder = { Text("Rank chunks semantically by topic…") },
+                                leadingIcon = { Icon(Icons.Outlined.Search, contentDescription = null, modifier = Modifier.size(18.dp), tint = ArenaAccent) },
+                                trailingIcon = {
+                                    if (chunkQuery.isNotEmpty()) {
+                                        IconButton(onClick = { chunkQuery = "" }) {
+                                            Icon(Icons.Outlined.Close, contentDescription = "Clear chunk search", modifier = Modifier.size(18.dp))
+                                        }
+                                    }
+                                },
+                                singleLine = true,
+                                shape = RoundedCornerShape(8.dp),
+                                modifier = Modifier.fillMaxWidth().testTag("doc_chunk_search_input")
+                            )
+                            if (rankedChunks.isEmpty()) {
+                                Text("No text extracted to chunk yet.", style = MaterialTheme.typography.bodySmall, color = ArenaTextSecondary)
+                            } else {
+                                rankedChunks.take(25).forEach { scored ->
+                                    val chunk = scored.chunk
+                                    val isPinned = chunk.key in pinnedChunkKeys
+                                    val scorePct = (scored.semanticScore * 100f).toInt().coerceIn(0, 100)
+                                    Surface(
+                                        color = ArenaBackground,
+                                        border = androidx.compose.foundation.BorderStroke(1.dp, if (isPinned) ArenaAccent else ArenaBorder),
+                                        shape = RoundedCornerShape(8.dp),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Text(
+                                                    buildString {
+                                                        append("Chunk #${chunk.index + 1} • ~${chunk.tokenEstimate} tok")
+                                                        if (!chunk.headingHint.isNullOrBlank()) append(" • ${chunk.headingHint}")
+                                                    },
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = ArenaAccent,
+                                                    modifier = Modifier.weight(1f)
+                                                )
+                                                if (chunkQuery.isNotBlank()) {
+                                                    StatusPill("$scorePct%", ArenaInfo, ArenaInfoContainer)
+                                                }
+                                            }
+                                            Text(
+                                                text = chunk.text.take(360) + if (chunk.text.length > 360) "…" else "",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = ArenaTextSecondary
+                                            )
+                                            Row(
+                                                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                FilterChip(
+                                                    selected = isPinned,
+                                                    onClick = { onTogglePinChunk(chunk.key) },
+                                                    label = { Text(if (isPinned) "Pinned ✓" else "+ Context") },
+                                                    modifier = Modifier.testTag("chunk_pin_chip_${chunk.index}")
+                                                )
+                                                TextButton(onClick = {
+                                                    copyToClipboard(context, "${doc.title} #${chunk.index + 1}", chunk.text)
+                                                    onNotify("Chunk #${chunk.index + 1} copied")
+                                                }) { Text("Copy", color = ArenaTextSecondary) }
+                                                TextButton(onClick = { onSaveChunkToMemory(chunk) }) {
+                                                    Text("To Memory", color = ArenaSuccess)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    2 -> {
                         Column(
                             modifier = Modifier
                                 .weight(1f, fill = false)
@@ -195,7 +403,7 @@ fun DocumentExtractionDialog(
                             }
                         }
                     }
-                    2 -> {
+                    3 -> {
                         Column(
                             modifier = Modifier
                                 .weight(1f, fill = false)
@@ -347,4 +555,32 @@ fun CreateTextDocumentDialog(
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } }
     )
+}
+
+@Composable
+fun highlightSearchSnippet(text: String, tokens: List<String>): AnnotatedString {
+    if (text.isEmpty() || tokens.isEmpty()) return AnnotatedString(text)
+    return buildAnnotatedString {
+        append(text)
+        val lower = text.lowercase()
+        for (token in tokens) {
+            if (token.isEmpty()) continue
+            var start = 0
+            while (start < lower.length) {
+                val idx = lower.indexOf(token, start)
+                if (idx < 0) break
+                val end = (idx + token.length).coerceAtMost(text.length)
+                addStyle(
+                    style = SpanStyle(
+                        color = ArenaAccent,
+                        background = ArenaAccentContainer,
+                        fontWeight = FontWeight.SemiBold
+                    ),
+                    start = idx,
+                    end = end
+                )
+                start = end
+            }
+        }
+    }
 }

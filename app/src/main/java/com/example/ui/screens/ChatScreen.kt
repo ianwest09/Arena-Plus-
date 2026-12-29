@@ -26,7 +26,13 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.data.local.ConversationEntity
 import com.example.data.local.MessageEntity
+import com.example.domain.ChatExportBundle
+import com.example.domain.ConversationTaxonomy
+import com.example.domain.DictationState
+import com.example.domain.SystemPersonaPresets
+import com.example.domain.VoiceDictationManager
 import com.example.ui.ArenaViewModel
 import com.example.ui.components.*
 import com.example.ui.navigation.ArenaDestination
@@ -73,13 +79,17 @@ internal fun buildChatFeedEntries(messages: List<MessageEntity>, searchQuery: St
 @Composable
 fun ChatScreen(
     viewModel: ArenaViewModel,
-    onVoiceInputRequest: ((String) -> Unit) -> Unit,
+    onVoiceInputRequest: (onPartial: (String) -> Unit, onFinal: (String) -> Unit) -> Unit,
+    onVoiceFallbackDialog: (onFinal: (String) -> Unit) -> Unit,
     onImportDocumentRequest: () -> Unit,
+    onExportChatRequest: (ChatExportBundle) -> Unit = {},
+    onOpenTtsSettings: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    val preferences by viewModel.preferences.collectAsStateWithLifecycle()
     val isOnline by viewModel.isOnline.collectAsStateWithLifecycle()
     val conversations by viewModel.conversations.collectAsStateWithLifecycle()
     val conversationStats by viewModel.conversationStats.collectAsStateWithLifecycle()
@@ -89,6 +99,8 @@ fun ChatScreen(
     val documents by viewModel.documents.collectAsStateWithLifecycle()
     val pendingMemories by viewModel.pendingMemories.collectAsStateWithLifecycle()
     val isSpeaking by viewModel.isSpeaking.collectAsStateWithLifecycle()
+    val dictationState by viewModel.dictationState.collectAsStateWithLifecycle()
+    val speechEngines by viewModel.speechEngines.collectAsStateWithLifecycle()
 
     val currentConvo = conversations.firstOrNull { it.id == uiState.selectedConversationId }
     val activeProvider = providers.firstOrNull { it.id == currentConvo?.providerId }
@@ -97,6 +109,8 @@ fun ChatScreen(
     val currentProject = projects.firstOrNull { it.id == currentConvo?.projectId }
 
     var inputText by remember { mutableStateOf("") }
+    var preDictationInput by remember { mutableStateOf("") }
+    var showSpeechEngineDialog by remember { mutableStateOf(false) }
     var showInChatSearch by remember { mutableStateOf(false) }
     var showConversationsDialog by remember { mutableStateOf(false) }
     var showModelDialog by remember { mutableStateOf(false) }
@@ -105,7 +119,9 @@ fun ChatScreen(
     var showAttachDialog by remember { mutableStateOf(false) }
     var showRenameDialog by remember { mutableStateOf(false) }
     var showProjectAssignDialog by remember { mutableStateOf(false) }
+    var showExportDialog by remember { mutableStateOf(false) }
     var showChatMenu by remember { mutableStateOf(false) }
+    var labelingConversation by remember { mutableStateOf<ConversationEntity?>(null) }
     var editingMessage by remember { mutableStateOf<MessageEntity?>(null) }
     var inspectOverrideJson by remember { mutableStateOf<String?>(null) }
 
@@ -147,6 +163,7 @@ fun ChatScreen(
                     onSelectConversation = viewModel::openConversation,
                     onNewConversation = { viewModel.createNewConversation() },
                     onTogglePin = viewModel::togglePinConversation,
+                    onEditLabels = { labelingConversation = it },
                     modifier = Modifier.width(268.dp)
                 )
             }
@@ -177,13 +194,26 @@ fun ChatScreen(
                                     }
                                 }
                                 Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = currentConvo?.title ?: "Arena Studio Chat",
-                                        style = MaterialTheme.typography.titleSmall,
-                                        color = ArenaTextPrimary,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        if (currentConvo?.colorLabelHex?.isNotBlank() == true) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(9.dp)
+                                                    .clip(androidx.compose.foundation.shape.CircleShape)
+                                                    .background(parseSafeColor(currentConvo.colorLabelHex))
+                                            )
+                                        }
+                                        Text(
+                                            text = currentConvo?.title ?: "Arena Studio Chat",
+                                            style = MaterialTheme.typography.titleSmall,
+                                            color = ArenaTextPrimary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
                                     Text(
                                         text = buildString {
                                             if (uiState.isArenaMode) {
@@ -212,6 +242,12 @@ fun ChatScreen(
                                     }
                                 }
                                 IconButton(
+                                    onClick = onOpenTtsSettings,
+                                    modifier = Modifier.testTag("chat_tts_settings_btn")
+                                ) {
+                                    Icon(Icons.Rounded.RecordVoiceOver, contentDescription = "TTS voice & speed settings", tint = ArenaInfo)
+                                }
+                                IconButton(
                                     onClick = {
                                         showInChatSearch = !showInChatSearch
                                         if (!showInChatSearch) viewModel.updateInChatSearch("")
@@ -223,6 +259,18 @@ fun ChatScreen(
                                         contentDescription = "Search conversation messages",
                                         tint = if (showInChatSearch) ArenaAccent else ArenaTextSecondary
                                     )
+                                }
+                                if (currentConvo != null && messages.isNotEmpty()) {
+                                    IconButton(
+                                        onClick = { showExportDialog = true },
+                                        modifier = Modifier.testTag("chat_export_btn")
+                                    ) {
+                                        Icon(
+                                            Icons.Outlined.FileDownload,
+                                            contentDescription = "Export chat history",
+                                            tint = ArenaTextSecondary
+                                        )
+                                    }
                                 }
                                 IconButton(
                                     onClick = { viewModel.createNewConversation() },
@@ -281,21 +329,27 @@ fun ChatScreen(
                                                 onClick = { showChatMenu = false; viewModel.regenerateLastResponse(currentConvo.id) }
                                             )
                                             DropdownMenuItem(
-                                                text = { Text("Export Conversation") },
-                                                leadingIcon = { Icon(Icons.Outlined.Share, null) },
+                                                text = { Text("Tags & Color Label") },
+                                                leadingIcon = { Icon(Icons.Outlined.Label, null) },
                                                 onClick = {
                                                     showChatMenu = false
-                                                    val exported = buildString {
-                                                        appendLine("# ${currentConvo.title}")
-                                                        appendLine()
-                                                        messages.forEach { m ->
-                                                            val tag = if (m.arenaVote == "WINNER") " [WINNER]" else ""
-                                                            appendLine("### ${m.role.uppercase()} (${m.modelId})$tag")
-                                                            appendLine(m.content)
-                                                            appendLine()
-                                                        }
-                                                    }
-                                                    viewModel.shareText(exported, currentConvo.title)
+                                                    labelingConversation = currentConvo
+                                                }
+                                            )
+                                            DropdownMenuItem(
+                                                text = { Text("Export Chat & Summaries") },
+                                                leadingIcon = { Icon(Icons.Outlined.FileDownload, null) },
+                                                onClick = {
+                                                    showChatMenu = false
+                                                    showExportDialog = true
+                                                }
+                                            )
+                                            DropdownMenuItem(
+                                                text = { Text("Open Free Arena.ai Hub") },
+                                                leadingIcon = { Icon(Icons.Rounded.Public, null) },
+                                                onClick = {
+                                                    showChatMenu = false
+                                                    viewModel.navigateTo(ArenaDestination.ARENA_WEB)
                                                 }
                                             )
                                         }
@@ -365,6 +419,34 @@ fun ChatScreen(
                                 },
                                 leadingIcon = { Icon(Icons.Outlined.Psychology, null, modifier = Modifier.size(14.dp)) }
                             )
+                            if (currentConvo?.categoryLabel?.isNotBlank() == true) {
+                                val catTint = if (currentConvo.colorLabelHex.isNotBlank()) parseSafeColor(currentConvo.colorLabelHex) else ArenaAccent
+                                StatusPill(currentConvo.categoryLabel, catTint, catTint.copy(alpha = 0.16f), Icons.Outlined.Label)
+                            }
+                            val customPersonas = remember(preferences.customPersonaPresetsJson) {
+                                SystemPersonaPresets.parseCustomPresets(preferences.customPersonaPresetsJson)
+                            }
+                            val activePersonaPair = remember(
+                                preferences.globalInstructionsEnabled,
+                                preferences.activePersonaPresetId,
+                                preferences.globalSystemInstructions,
+                                customPersonas
+                            ) {
+                                SystemPersonaPresets.resolveEffectiveInstructions(
+                                    enabled = preferences.globalInstructionsEnabled,
+                                    activePresetId = preferences.activePersonaPresetId,
+                                    customInstructions = preferences.globalSystemInstructions,
+                                    customPresets = customPersonas
+                                )
+                            }
+                            if (activePersonaPair.first.isNotBlank()) {
+                                AssistChip(
+                                    onClick = { viewModel.navigateTo(ArenaDestination.ROUTING) },
+                                    label = { Text(activePersonaPair.first, style = MaterialTheme.typography.labelSmall) },
+                                    leadingIcon = { Icon(Icons.Outlined.RecordVoiceOver, null, modifier = Modifier.size(14.dp)) },
+                                    modifier = Modifier.testTag("chat_active_persona_chip")
+                                )
+                            }
                             if (currentConvo?.isPrivate == true) {
                                 StatusPill("Private isolated", ArenaPurple, ArenaPurpleContainer, Icons.Outlined.VisibilityOff)
                             }
@@ -555,83 +637,390 @@ fun ChatScreen(
                     }
                 }
 
+                // Live Whisper / Speech Dictation Strip
+                AnimatedVisibility(visible = dictationState !is DictationState.Idle) {
+                    when (val ds = dictationState) {
+                        is DictationState.Listening -> {
+                            Surface(
+                                color = if (ds.isWhisper) ArenaAccentContainer else ArenaSecondarySurface,
+                                border = BorderStroke(1.dp, if (ds.isWhisper) ArenaAccent else ArenaBorder),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("dictation_listening_strip")
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Icon(
+                                        Icons.Rounded.GraphicEq,
+                                        contentDescription = null,
+                                        tint = ArenaAccent,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            Text(
+                                                text = if (ds.isWhisper) "Whisper Listening" else "Listening",
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = ArenaAccent
+                                            )
+                                            Text(
+                                                text = ds.engineLabel,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = ArenaTextSecondary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                        LinearProgressIndicator(
+                                            progress = { (ds.rmsDb / 10f).coerceIn(0.08f, 1f) },
+                                            color = ArenaAccent,
+                                            trackColor = ArenaBackground,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .height(4.dp)
+                                                .clip(RoundedCornerShape(2.dp))
+                                        )
+                                    }
+                                    TextButton(
+                                        onClick = { viewModel.stopVoiceDictation() },
+                                        modifier = Modifier.testTag("dictation_stop_btn")
+                                    ) {
+                                        Text("Done", color = ArenaSuccess)
+                                    }
+                                    IconButton(
+                                        onClick = {
+                                            viewModel.cancelVoiceDictation()
+                                            inputText = preDictationInput
+                                        },
+                                        modifier = Modifier.testTag("dictation_cancel_btn")
+                                    ) {
+                                        Icon(Icons.Outlined.Close, contentDescription = "Cancel dictation", tint = ArenaTextSecondary)
+                                    }
+                                }
+                            }
+                        }
+                        is DictationState.Processing -> {
+                            Surface(
+                                color = ArenaSecondarySurface,
+                                border = BorderStroke(1.dp, ArenaBorder),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = ArenaAccent)
+                                    Text(
+                                        "Transcribing with ${ds.engineLabel}…",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = ArenaTextPrimary,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    IconButton(onClick = { viewModel.cancelVoiceDictation() }) {
+                                        Icon(Icons.Outlined.Close, contentDescription = "Cancel transcription", tint = ArenaTextSecondary)
+                                    }
+                                }
+                            }
+                        }
+                        is DictationState.Error -> {
+                            Surface(
+                                color = ArenaErrorContainer,
+                                border = BorderStroke(1.dp, ArenaError.copy(alpha = 0.5f)),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("dictation_error_strip")
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Text(
+                                        ds.message,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = ArenaError,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    if (ds.canFallbackToIntent) {
+                                        TextButton(
+                                            onClick = {
+                                                viewModel.clearDictationError()
+                                                onVoiceFallbackDialog { spoken ->
+                                                    inputText = VoiceDictationManager.mergeDictatedText(inputText, spoken)
+                                                }
+                                            },
+                                            modifier = Modifier.testTag("dictation_dialog_fallback_btn")
+                                        ) {
+                                            Text("Use App", color = ArenaAccent)
+                                        }
+                                    }
+                                    IconButton(onClick = { viewModel.clearDictationError() }) {
+                                        Icon(Icons.Outlined.Close, contentDescription = "Dismiss error", tint = ArenaError)
+                                    }
+                                }
+                            }
+                        }
+                        DictationState.Idle -> Unit
+                    }
+                }
+
                 // Composer Bar
+                val isListening = dictationState is DictationState.Listening
+                val isProcessingSpeech = dictationState is DictationState.Processing
                 Surface(
                     color = ArenaPrimarySurface,
                     border = BorderStroke(1.dp, ArenaBorder),
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 6.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.Bottom
-                    ) {
-                        IconButton(onClick = { showAttachDialog = true }, modifier = Modifier.testTag("chat_attach_btn")) {
-                            Icon(Icons.Outlined.AttachFile, contentDescription = "Attach document", tint = ArenaTextSecondary)
-                        }
-                        IconButton(
-                            onClick = {
-                                onVoiceInputRequest { spoken ->
-                                    inputText = if (inputText.isBlank()) spoken else "$inputText $spoken"
-                                }
-                            },
-                            modifier = Modifier.testTag("chat_voice_btn")
-                        ) {
-                            Icon(Icons.Outlined.Mic, contentDescription = "Voice input", tint = ArenaTextSecondary)
-                        }
-                        OutlinedTextField(
-                            value = inputText,
-                            onValueChange = { inputText = it },
+                    Column {
+                        Row(
                             modifier = Modifier
-                                .weight(1f)
-                                .heightIn(max = 128.dp)
-                                .testTag("chat_message_input"),
-                            placeholder = {
-                                Text(
-                                    when {
-                                        !isOnline -> "Draft or queue offline…"
-                                        uiState.isArenaMode -> "Ask ${uiState.arenaContenders.size} Arena models…"
-                                        else -> "Ask anything…"
-                                    }
-                                )
-                            },
-                            shape = RoundedCornerShape(10.dp),
-                            colors = OutlinedTextFieldDefaults.colors(
-                                focusedContainerColor = ArenaSecondarySurface,
-                                unfocusedContainerColor = ArenaSecondarySurface,
-                                focusedBorderColor = ArenaAccent,
-                                unfocusedBorderColor = ArenaBorder
-                            )
-                        )
-                        Spacer(modifier = Modifier.width(4.dp))
-                        if (uiState.isGenerating) {
-                            IconButton(onClick = viewModel::stopGeneration, modifier = Modifier.testTag("chat_stop_btn")) {
-                                Icon(Icons.Rounded.Stop, contentDescription = "Stop generation", tint = ArenaError)
-                            }
-                        } else {
-                            IconButton(
+                                .fillMaxWidth()
+                                .padding(horizontal = 10.dp, vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            TextButton(
                                 onClick = {
-                                    if (inputText.isNotBlank()) {
-                                        val text = inputText
-                                        inputText = ""
-                                        viewModel.sendUserMessage(text)
-                                    }
+                                    viewModel.refreshSpeechEngines()
+                                    showSpeechEngineDialog = true
                                 },
-                                enabled = inputText.isNotBlank(),
-                                modifier = Modifier.testTag("chat_send_btn")
+                                modifier = Modifier.testTag("chat_speech_engine_btn")
                             ) {
                                 Icon(
-                                    Icons.AutoMirrored.Rounded.Send,
-                                    contentDescription = "Send",
-                                    tint = if (inputText.isNotBlank()) ArenaAccent else ArenaTextTertiary
+                                    Icons.Outlined.RecordVoiceOver,
+                                    contentDescription = null,
+                                    tint = if (uiState.whisperInstalled) ArenaSuccess else ArenaTextSecondary,
+                                    modifier = Modifier.size(14.dp)
                                 )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = if (uiState.whisperInstalled) {
+                                        "Dictation: ${uiState.activeSpeechEngineLabel}"
+                                    } else {
+                                        "Dictation: ${uiState.activeSpeechEngineLabel} (tap to pick)"
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (uiState.whisperInstalled) ArenaSuccess else ArenaTextSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            if (uiState.whisperInstalled && preferences.preferOfflineSpeech) {
+                                Text(
+                                    "Offline",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = ArenaAccent
+                                )
+                            }
+                        }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 6.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.Bottom
+                        ) {
+                            IconButton(onClick = { showAttachDialog = true }, modifier = Modifier.testTag("chat_attach_btn")) {
+                                Icon(Icons.Outlined.AttachFile, contentDescription = "Attach document", tint = ArenaTextSecondary)
+                            }
+                            IconButton(
+                                onClick = {
+                                    when {
+                                        isListening -> viewModel.stopVoiceDictation()
+                                        isProcessingSpeech -> viewModel.cancelVoiceDictation()
+                                        else -> {
+                                            preDictationInput = inputText
+                                            viewModel.clearDictationError()
+                                            onVoiceInputRequest(
+                                                { partial ->
+                                                    inputText = VoiceDictationManager.mergeDictatedText(preDictationInput, partial)
+                                                },
+                                                { spoken ->
+                                                    inputText = VoiceDictationManager.mergeDictatedText(preDictationInput, spoken)
+                                                    preDictationInput = inputText
+                                                }
+                                            )
+                                        }
+                                    }
+                                },
+                                modifier = Modifier.testTag("chat_voice_btn")
+                            ) {
+                                Icon(
+                                    imageVector = if (isListening) Icons.Rounded.StopCircle else Icons.Outlined.Mic,
+                                    contentDescription = if (isListening) "Stop voice dictation" else "Start voice dictation",
+                                    tint = when {
+                                        isListening -> ArenaError
+                                        uiState.whisperInstalled -> ArenaAccent
+                                        else -> ArenaTextSecondary
+                                    }
+                                )
+                            }
+                            OutlinedTextField(
+                                value = inputText,
+                                onValueChange = { inputText = it },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(max = 128.dp)
+                                    .testTag("chat_message_input"),
+                                placeholder = {
+                                    Text(
+                                        when {
+                                            isListening -> "Listening… speak now"
+                                            !isOnline -> "Draft or queue offline…"
+                                            uiState.isArenaMode -> "Ask ${uiState.arenaContenders.size} Arena models…"
+                                            else -> "Ask anything…"
+                                        }
+                                    )
+                                },
+                                shape = RoundedCornerShape(10.dp),
+                                colors = OutlinedTextFieldDefaults.colors(
+                                    focusedContainerColor = ArenaSecondarySurface,
+                                    unfocusedContainerColor = ArenaSecondarySurface,
+                                    focusedBorderColor = ArenaAccent,
+                                    unfocusedBorderColor = ArenaBorder
+                                )
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            if (uiState.isGenerating) {
+                                IconButton(onClick = viewModel::stopGeneration, modifier = Modifier.testTag("chat_stop_btn")) {
+                                    Icon(Icons.Rounded.Stop, contentDescription = "Stop generation", tint = ArenaError)
+                                }
+                            } else {
+                                IconButton(
+                                    onClick = {
+                                        if (inputText.isNotBlank()) {
+                                            if (isListening) viewModel.cancelVoiceDictation()
+                                            val text = inputText
+                                            inputText = ""
+                                            preDictationInput = ""
+                                            viewModel.sendUserMessage(text)
+                                        }
+                                    },
+                                    enabled = inputText.isNotBlank(),
+                                    modifier = Modifier.testTag("chat_send_btn")
+                                ) {
+                                    Icon(
+                                        Icons.AutoMirrored.Rounded.Send,
+                                        contentDescription = "Send",
+                                        tint = if (inputText.isNotBlank()) ArenaAccent else ArenaTextTertiary
+                                    )
+                                }
                             }
                         }
                     }
                 }
             }
         }
+    }
+
+    if (showSpeechEngineDialog) {
+        AlertDialog(
+            onDismissRequest = { showSpeechEngineDialog = false },
+            containerColor = ArenaPrimarySurface,
+            title = { Text("Voice Dictation Engine", color = ArenaTextPrimary) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        if (uiState.whisperInstalled) {
+                            "Whisper is installed on this phone and prioritized automatically in Auto mode."
+                        } else {
+                            "Select an installed speech recognition app. If you have Whisper installed, tap Rescan."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = ArenaTextSecondary
+                    )
+                    Surface(
+                        color = if (preferences.preferredSpeechEngineKey.isBlank()) ArenaAccentContainer else ArenaSecondarySurface,
+                        shape = RoundedCornerShape(8.dp),
+                        onClick = {
+                            viewModel.setPreferredSpeechEngine("")
+                            showSpeechEngineDialog = false
+                        },
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Auto (Prefer Whisper)", style = MaterialTheme.typography.bodyMedium, color = ArenaTextPrimary)
+                                Text("Uses Whisper RecognitionService or Activity when installed", style = MaterialTheme.typography.labelSmall, color = ArenaTextSecondary)
+                            }
+                            if (preferences.preferredSpeechEngineKey.isBlank()) {
+                                Icon(Icons.Rounded.Check, contentDescription = "Selected", tint = ArenaAccent)
+                            }
+                        }
+                    }
+                    speechEngines.forEach { engine ->
+                        val selected = preferences.preferredSpeechEngineKey == engine.key
+                        Surface(
+                            color = if (selected) ArenaAccentContainer else ArenaSecondarySurface,
+                            shape = RoundedCornerShape(8.dp),
+                            onClick = {
+                                viewModel.setPreferredSpeechEngine(engine.key)
+                                showSpeechEngineDialog = false
+                            },
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        if (engine.isWhisper) "${engine.label} (Whisper)" else engine.label,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = ArenaTextPrimary
+                                    )
+                                    Text(
+                                        "${engine.packageName} • ${if (engine.kind == com.example.domain.SpeechEngineKind.RECOGNITION_SERVICE) "Inline service" else "App dialog"}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = ArenaTextSecondary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                if (selected) {
+                                    Icon(Icons.Rounded.Check, contentDescription = "Selected", tint = ArenaAccent)
+                                }
+                            }
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("Prefer offline speech", style = MaterialTheme.typography.bodySmall, color = ArenaTextPrimary)
+                        Switch(
+                            checked = preferences.preferOfflineSpeech,
+                            onCheckedChange = viewModel::setPreferOfflineSpeech
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { viewModel.refreshSpeechEngines() }) { Text("Rescan", color = ArenaInfo) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showSpeechEngineDialog = false }) { Text("Close") }
+            }
+        )
     }
 
     if (showConversationsDialog) {
@@ -648,6 +1037,7 @@ fun ChatScreen(
             onMergeIntoCurrent = { sourceId ->
                 currentConvo?.id?.let { viewModel.mergeConversations(it, sourceId) }
             },
+            onEditLabels = { labelingConversation = it },
             onDismiss = { showConversationsDialog = false }
         )
     }
@@ -751,6 +1141,35 @@ fun ChatScreen(
                 ) { Text("Update & send") }
             },
             dismissButton = { TextButton(onClick = { editingMessage = null }) { Text("Cancel") } }
+        )
+    }
+
+    if (showExportDialog && currentConvo != null) {
+        ChatExportDialog(
+            conversationId = currentConvo.id,
+            conversationTitle = currentConvo.title,
+            messageCount = messages.count { it.isActive },
+            totalThreadCount = conversations.size,
+            onBuildBundle = viewModel::buildChatExportBundle,
+            onSaveLocally = onExportChatRequest,
+            onShare = { bundle ->
+                viewModel.shareText(bundle.content, bundle.fileName)
+            },
+            onDismiss = { showExportDialog = false }
+        )
+    }
+
+    labelingConversation?.let { target ->
+        val existingTags = remember(conversations) { ConversationTaxonomy.collectAllTags(conversations) }
+        val existingCategories = remember(conversations) { ConversationTaxonomy.collectCategories(conversations) }
+        ConversationLabelDialog(
+            conversation = target,
+            existingTags = existingTags,
+            existingCategories = existingCategories,
+            onSave = { category, colorHex, tagsCsv ->
+                viewModel.updateConversationOrganization(target.id, category, colorHex, tagsCsv)
+            },
+            onDismiss = { labelingConversation = null }
         )
     }
 }

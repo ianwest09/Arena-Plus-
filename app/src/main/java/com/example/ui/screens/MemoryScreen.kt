@@ -11,6 +11,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ManageSearch
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
@@ -25,6 +26,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.local.*
+import com.example.domain.SemanticVectorEngine
 import com.example.firebase.CloudSyncCounts
 import com.example.firebase.CloudUiState
 import com.example.firebase.FirestoreSyncViewModel
@@ -44,10 +46,15 @@ fun MemoryScreen(
 ) {
     val memories by viewModel.memories.collectAsStateWithLifecycle()
     val pending by viewModel.pendingMemories.collectAsStateWithLifecycle()
+    val documents by viewModel.documents.collectAsStateWithLifecycle()
     val projects by viewModel.projects.collectAsStateWithLifecycle()
     val edges by viewModel.knowledgeEdges.collectAsStateWithLifecycle()
     val preferences by viewModel.preferences.collectAsStateWithLifecycle()
     val isOnline by viewModel.isOnline.collectAsStateWithLifecycle()
+    val memoryVectors by viewModel.memoryVectors.collectAsStateWithLifecycle()
+    val vectorIndexStats by viewModel.vectorIndexStats.collectAsStateWithLifecycle()
+    val docEmbeddingStats by viewModel.docEmbeddingStats.collectAsStateWithLifecycle()
+    val uiState by viewModel.uiState.collectAsStateWithLifecycle()
 
     val emptyCloudMemFlow = remember { MutableStateFlow(emptyList<com.example.firebase.CloudMemory>()) }
     val defaultSyncStateFlow = remember { MutableStateFlow<CloudUiState<CloudSyncCounts>>(CloudUiState.Loading) }
@@ -58,11 +65,13 @@ fun MemoryScreen(
     val isSyncing by (syncViewModel?.isSyncing ?: falseFlow).collectAsStateWithLifecycle()
 
     val cloudMemoryIds = remember(cloudMemories) { cloudMemories.map { it.id }.toSet() }
+    val conflictWarnings = remember(memories) { viewModel.detectMemoryConflicts(memories) }
 
-    var selectedTab by remember { mutableIntStateOf(0) } // 0=Memories, 1=Review, 2=Graph
+    var selectedTab by remember { mutableIntStateOf(0) } // 0=Facts, 1=Context, 2=Vectors, 3=Review, 4=Graph
     var search by remember { mutableStateOf("") }
     var categoryFilter by remember { mutableStateOf("ALL") }
     var showEditor by remember { mutableStateOf(false) }
+    var showCloudVault by remember { mutableStateOf(false) }
     var editingMemory by remember { mutableStateOf<MemoryEntity?>(null) }
     var defaultNewCategory by remember { mutableStateOf("PERSONAL") }
     var defaultNewClassification by remember { mutableStateOf("CONFIRMED_FACT") }
@@ -99,14 +108,17 @@ fun MemoryScreen(
 
     Box(modifier = modifier.fillMaxSize().background(ArenaBackground)) {
         Column(modifier = Modifier.fillMaxSize()) {
-            PrimaryTabRow(
+            PrimaryScrollableTabRow(
                 selectedTabIndex = selectedTab,
                 containerColor = ArenaPrimarySurface,
-                contentColor = ArenaAccent
+                contentColor = ArenaAccent,
+                edgePadding = 8.dp
             ) {
-                Tab(selected = selectedTab == 0, onClick = { selectedTab = 0 }, text = { Text("Memories (${memories.count { it.status == "APPROVED" }})") })
-                Tab(selected = selectedTab == 1, onClick = { selectedTab = 1 }, text = { Text("Review (${pending.size})") })
-                Tab(selected = selectedTab == 2, onClick = { selectedTab = 2 }, text = { Text("Graph (${edges.size})") })
+                Tab(selected = selectedTab == 0, onClick = { selectedTab = 0 }, text = { Text("Facts", maxLines = 1) }, modifier = Modifier.testTag("memory_tab_list"))
+                Tab(selected = selectedTab == 1, onClick = { selectedTab = 1 }, text = { Text("Context", maxLines = 1) }, modifier = Modifier.testTag("memory_tab_context"))
+                Tab(selected = selectedTab == 2, onClick = { selectedTab = 2 }, text = { Text("Vectors", maxLines = 1) }, modifier = Modifier.testTag("memory_tab_vectors"))
+                Tab(selected = selectedTab == 3, onClick = { selectedTab = 3 }, text = { Text("Review (${pending.size})", maxLines = 1) }, modifier = Modifier.testTag("memory_tab_review"))
+                Tab(selected = selectedTab == 4, onClick = { selectedTab = 4 }, text = { Text("Graph", maxLines = 1) }, modifier = Modifier.testTag("memory_tab_graph"))
             }
 
             when (selectedTab) {
@@ -251,11 +263,122 @@ fun MemoryScreen(
                     }
                 }
                 1 -> {
+                    ContextItemsTab(
+                        memories = memories,
+                        documents = documents,
+                        projects = projects,
+                        attachedDocIds = uiState.attachedDocIds,
+                        pinnedChunkKeys = uiState.pinnedChunkKeys,
+                        docEmbeddingStats = docEmbeddingStats,
+                        preferences = preferences,
+                        conflictWarnings = conflictWarnings,
+                        isScanningFacts = uiState.isScanningFacts,
+                        onToggleGlobalMemories = { viewModel.setIncludeGlobalMemories(it) },
+                        onToggleDocumentsInContext = { viewModel.setIncludeDocuments(it) },
+                        onToggleGlobalInstructions = { viewModel.setGlobalInstructionsEnabled(it) },
+                        onUnpinDoc = { viewModel.toggleAttachDoc(it) },
+                        onUnpinChunk = { viewModel.togglePinChunk(it) },
+                        onClearPinnedContext = { viewModel.clearPinnedContext() },
+                        onScanChatsForFacts = { viewModel.scanConversationsForFacts() },
+                        onPromoteToGlobal = { mem ->
+                            viewModel.promoteMemoryToGlobal(mem) { saved ->
+                                if (isOnline) syncViewModel?.syncMemory(saved)
+                            }
+                        },
+                        onEditMemory = { mem -> editingMemory = mem; showEditor = true },
+                        onDeleteMemory = { mem ->
+                            viewModel.deleteMemory(mem.id)
+                            if (isOnline) syncViewModel?.deleteCloudMemory(mem.id)
+                        },
+                        modifier = Modifier.weight(1f).fillMaxWidth()
+                    )
+                }
+                2 -> {
+                    VectorMemoryViewerTab(
+                        memories = memories,
+                        projects = projects,
+                        vectors = memoryVectors,
+                        indexStats = vectorIndexStats,
+                        onReindexVectors = { viewModel.rebuildMemoryVectors() },
+                        onToggleTag = { mem, tag ->
+                            viewModel.toggleMemoryTag(mem, tag) { saved ->
+                                if (isOnline) syncViewModel?.syncMemory(saved)
+                            }
+                        },
+                        onAddTag = { mem, tag ->
+                            viewModel.addMemoryTag(mem, tag) { saved ->
+                                if (isOnline) syncViewModel?.syncMemory(saved)
+                            }
+                        },
+                        onEditMemory = { mem -> editingMemory = mem; showEditor = true },
+                        onOpenCloudVault = syncViewModel?.let { { showCloudVault = true } },
+                        modifier = Modifier.weight(1f).fillMaxWidth()
+                    )
+                }
+                3 -> {
                     LazyColumn(
                         modifier = Modifier.weight(1f).fillMaxWidth(),
                         contentPadding = PaddingValues(16.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
+                        item {
+                            ArenaCard(containerColor = ArenaSecondarySurface) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text("Extracted Fact Review Queue", style = MaterialTheme.typography.titleSmall, color = ArenaTextPrimary)
+                                        Text(
+                                            "Scan saved conversations offline or review detected preferences before promoting them to memory.",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = ArenaTextSecondary
+                                        )
+                                    }
+                                    StatusPill("${pending.size}", ArenaPurple, ArenaPurpleContainer)
+                                }
+                                Spacer(modifier = Modifier.height(8.dp))
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                                    Button(
+                                        onClick = { viewModel.scanConversationsForFacts() },
+                                        enabled = !uiState.isScanningFacts,
+                                        colors = ButtonDefaults.buttonColors(containerColor = ArenaAccent, contentColor = ArenaOnAccent),
+                                        modifier = Modifier.weight(1f).testTag("review_scan_chats_btn")
+                                    ) {
+                                        Icon(Icons.AutoMirrored.Rounded.ManageSearch, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text(if (uiState.isScanningFacts) "Scanning…" else "Scan Chats")
+                                    }
+                                    if (pending.isNotEmpty()) {
+                                        OutlinedButton(
+                                            onClick = {
+                                                viewModel.approveAllPendingMemories { approved ->
+                                                    if (isOnline) syncViewModel?.syncMemory(approved)
+                                                }
+                                            },
+                                            modifier = Modifier.weight(1f).testTag("review_approve_all_btn")
+                                        ) {
+                                            Text("Approve All")
+                                        }
+                                    }
+                                }
+                                if (pending.isNotEmpty()) {
+                                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                                        TextButton(
+                                            onClick = {
+                                                viewModel.discardAllPendingMemories { id ->
+                                                    if (isOnline) syncViewModel?.deleteCloudMemory(id)
+                                                }
+                                            },
+                                            modifier = Modifier.heightIn(min = 48.dp).testTag("review_discard_all_btn")
+                                        ) {
+                                            Text("Discard All", color = ArenaError)
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         if (pending.isEmpty()) {
                             item {
                                 EmptyStatePanel(
@@ -295,7 +418,7 @@ fun MemoryScreen(
                         }
                     }
                 }
-                2 -> {
+                4 -> {
                     KnowledgeGraphTab(edges = edges, memories = memories, projects = projects)
                 }
             }
@@ -326,6 +449,20 @@ fun MemoryScreen(
                 showEditor = false
             },
             onDismiss = { showEditor = false }
+        )
+    }
+
+    if (showCloudVault && syncViewModel != null) {
+        EncryptedCloudVaultDialog(
+            syncViewModel = syncViewModel,
+            isOnline = isOnline,
+            localMemoryCount = memories.size,
+            localDocumentCount = documents.size,
+            initialScope = com.example.domain.VaultExportScope.VECTORS,
+            initialTab = 0,
+            onRestored = { viewModel.refreshAfterVaultRestore() },
+            onPostMessage = { viewModel.postMessage(it) },
+            onDismiss = { showCloudVault = false }
         )
     }
 }
@@ -367,6 +504,18 @@ private fun MemoryCard(
         }
         Spacer(modifier = Modifier.height(6.dp))
         Text(memory.content, style = MaterialTheme.typography.bodySmall, color = ArenaTextSecondary)
+        val parsedTags = remember(memory.tagsCsv) { SemanticVectorEngine.parseTagsCsv(memory.tagsCsv) }
+        if (parsedTags.isNotEmpty()) {
+            Spacer(modifier = Modifier.height(6.dp))
+            Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                parsedTags.forEach { tag ->
+                    StatusPill("#$tag", ArenaInfo, ArenaInfoContainer)
+                }
+            }
+        }
         if (memory.conflictWithId != null) {
             Spacer(modifier = Modifier.height(4.dp))
             StatusPill("Possible overlap detected", ArenaWarning, ArenaWarningContainer, Icons.Outlined.WarningAmber)

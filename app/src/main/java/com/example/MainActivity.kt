@@ -3,8 +3,10 @@ package com.example
 import android.Manifest
 import android.app.Activity
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.os.Bundle
 import android.speech.RecognizerIntent
+import androidx.core.content.ContextCompat
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -14,7 +16,9 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
@@ -36,8 +40,13 @@ import com.example.firebase.FirestoreSyncViewModel
 import com.example.firebase.authStateFlow
 import com.example.firebase.configureAppCheck
 import com.example.firebase.signOut
+import com.example.domain.ChatExportBundle
+import com.example.domain.ChatExportFormat
+import com.example.domain.DocumentExportBundle
 import com.example.ui.ArenaViewModel
 import com.example.ui.components.StatusPill
+import com.example.ui.components.TtsPlaybackBar
+import com.example.ui.components.TtsVoiceAndSpeedDialog
 import com.example.ui.navigation.ArenaDestination
 import com.example.ui.screens.*
 import com.example.ui.theme.*
@@ -87,11 +96,12 @@ fun ArenaAuthGate() {
                         }
                         val databaseId = app.getString(R.string.firestore_database_id)
                         val firestore = FirebaseFirestore.getInstance(databaseId)
-                        val arenaDb = (app as ArenaStudioApp).container.database
+                        val appContainer = (app as ArenaStudioApp).container
                         FirestoreSyncViewModel(
-                            repository = FirestoreSyncRepository(firestore, arenaDb),
+                            repository = FirestoreSyncRepository(firestore, appContainer.database),
                             currentUserId = user.uid,
-                            displayName = displayName
+                            displayName = displayName,
+                            vectorStore = appContainer.vectorStore
                         )
                     }
                 }
@@ -124,6 +134,8 @@ fun ArenaStudioRoot(
     val pendingMemories by viewModel.pendingMemories.collectAsStateWithLifecycle()
     val queuedMessages by viewModel.queuedMessages.collectAsStateWithLifecycle()
 
+    val context = LocalContext.current
+    val preferences by viewModel.preferences.collectAsStateWithLifecycle()
     val drawerState = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
@@ -132,7 +144,10 @@ fun ArenaStudioRoot(
     var pendingDocProjectId by remember { mutableStateOf<String?>(null) }
     var pendingExportPassphrase by remember { mutableStateOf<String?>(null) }
     var pendingImportPassphrase by remember { mutableStateOf<String?>(null) }
-    var pendingVoiceCallback by remember { mutableStateOf<((String) -> Unit)?>(null) }
+    var pendingChatExportBundle by remember { mutableStateOf<ChatExportBundle?>(null) }
+    var pendingDocExportBundle by remember { mutableStateOf<DocumentExportBundle?>(null) }
+    var pendingVoicePartialCallback by remember { mutableStateOf<((String) -> Unit)?>(null) }
+    var pendingVoiceFinalCallback by remember { mutableStateOf<((String) -> Unit)?>(null) }
 
     val openDocumentLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument()
@@ -152,6 +167,36 @@ fun ArenaStudioRoot(
         pendingExportPassphrase = null
     }
 
+    val exportChatMarkdownLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("text/markdown")
+    ) { uri ->
+        val bundle = pendingChatExportBundle
+        if (uri != null && bundle != null) {
+            viewModel.saveChatExportToUri(uri, bundle)
+        }
+        pendingChatExportBundle = null
+    }
+
+    val exportChatJsonLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        val bundle = pendingChatExportBundle
+        if (uri != null && bundle != null) {
+            viewModel.saveChatExportToUri(uri, bundle)
+        }
+        pendingChatExportBundle = null
+    }
+
+    val exportDocMarkdownLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("text/markdown")
+    ) { uri ->
+        val bundle = pendingDocExportBundle
+        if (uri != null && bundle != null) {
+            viewModel.saveDocumentExportToUri(uri, bundle)
+        }
+        pendingDocExportBundle = null
+    }
+
     val importBackupLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri ->
@@ -167,25 +212,52 @@ fun ArenaStudioRoot(
         if (result.resultCode == Activity.RESULT_OK) {
             val matches = result.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
             val text = matches?.firstOrNull().orEmpty()
-            if (text.isNotBlank()) pendingVoiceCallback?.invoke(text)
+            if (text.isNotBlank()) pendingVoiceFinalCallback?.invoke(text)
         }
-        pendingVoiceCallback = null
+        pendingVoicePartialCallback = null
+        pendingVoiceFinalCallback = null
+    }
+
+    val launchIntentFallback: (Intent) -> Unit = { targetedIntent ->
+        runCatching { voiceResultLauncher.launch(targetedIntent) }.onFailure {
+            val genericIntent = com.example.domain.VoiceDictationManager.buildRecognitionIntent(
+                preferOffline = preferences.preferOfflineSpeech
+            )
+            runCatching { voiceResultLauncher.launch(genericIntent) }.onFailure {
+                viewModel.postMessage("Voice recognition service unavailable on this device.")
+                pendingVoicePartialCallback = null
+                pendingVoiceFinalCallback = null
+            }
+        }
+    }
+
+    val beginDictationSession: () -> Unit = {
+        val onPartial = pendingVoicePartialCallback
+        val onFinal = pendingVoiceFinalCallback
+        viewModel.dictationManager.startDictation(
+            preferredEngineKey = preferences.preferredSpeechEngineKey,
+            preferOffline = preferences.preferOfflineSpeech,
+            onPartialResult = { partial -> onPartial?.invoke(partial) },
+            onFinalResult = { spoken ->
+                onFinal?.invoke(spoken)
+                pendingVoicePartialCallback = null
+                pendingVoiceFinalCallback = null
+            },
+            onRequestIntentFallback = { targetedIntent, _ ->
+                launchIntentFallback(targetedIntent)
+            }
+        )
     }
 
     val audioPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
         if (granted) {
-            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                putExtra(RecognizerIntent.EXTRA_PROMPT, "Speak prompt for Arena Studio")
-            }
-            runCatching { voiceResultLauncher.launch(intent) }.onFailure {
-                viewModel.postMessage("Voice recognition service unavailable on this device.")
-            }
+            beginDictationSession()
         } else {
             viewModel.postMessage("Microphone permission denied.")
-            pendingVoiceCallback = null
+            pendingVoicePartialCallback = null
+            pendingVoiceFinalCallback = null
         }
     }
 
@@ -225,9 +297,42 @@ fun ArenaStudioRoot(
         importBackupLauncher.launch(arrayOf("*/*"))
     }
 
-    val launchVoiceInput: ((String) -> Unit) -> Unit = { callback ->
-        pendingVoiceCallback = callback
-        audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+    val launchExportChat: (ChatExportBundle) -> Unit = { bundle ->
+        pendingChatExportBundle = bundle
+        when (bundle.format) {
+            ChatExportFormat.MARKDOWN -> exportChatMarkdownLauncher.launch(bundle.fileName)
+            ChatExportFormat.JSON -> exportChatJsonLauncher.launch(bundle.fileName)
+        }
+    }
+
+    val launchExportDocMarkdown: (DocumentExportBundle) -> Unit = { bundle ->
+        pendingDocExportBundle = bundle
+        exportDocMarkdownLauncher.launch(bundle.fileName)
+    }
+
+    val launchVoiceInput: (onPartial: (String) -> Unit, onFinal: (String) -> Unit) -> Unit = { onPartial, onFinal ->
+        pendingVoicePartialCallback = onPartial
+        pendingVoiceFinalCallback = onFinal
+        val hasPerm = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        if (hasPerm) {
+            beginDictationSession()
+        } else {
+            audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
+
+    val launchVoiceFallbackDialog: (onFinal: (String) -> Unit) -> Unit = { onFinal ->
+        pendingVoicePartialCallback = null
+        pendingVoiceFinalCallback = onFinal
+        viewModel.dictationManager.launchActivityFallbackNow(
+            preferredEngineKey = preferences.preferredSpeechEngineKey,
+            preferOffline = preferences.preferOfflineSpeech
+        ) { targetedIntent, _ ->
+            launchIntentFallback(targetedIntent)
+        }
     }
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize().background(ArenaBackground)) {
@@ -238,7 +343,9 @@ fun ArenaStudioRoot(
                 NavigationRail(
                     containerColor = ArenaPrimarySurface,
                     contentColor = ArenaTextPrimary,
-                    modifier = Modifier.windowInsetsPadding(WindowInsets.systemBars.only(WindowInsetsSides.Vertical + WindowInsetsSides.Start))
+                    modifier = Modifier
+                        .windowInsetsPadding(WindowInsets.systemBars.only(WindowInsetsSides.Vertical + WindowInsetsSides.Start))
+                        .verticalScroll(rememberScrollState())
                 ) {
                     Spacer(modifier = Modifier.height(8.dp))
                     ArenaDestination.entries.forEach { dest ->
@@ -275,7 +382,10 @@ fun ArenaStudioRoot(
                     onImportDoc = launchDocumentPicker,
                     onExportBackup = launchExportBackup,
                     onImportBackup = launchImportBackup,
-                    onVoiceInput = launchVoiceInput
+                    onExportChat = launchExportChat,
+                    onExportDocumentMarkdown = launchExportDocMarkdown,
+                    onVoiceInput = launchVoiceInput,
+                    onVoiceFallbackDialog = launchVoiceFallbackDialog
                 )
             }
         } else {
@@ -290,6 +400,7 @@ fun ArenaStudioRoot(
                         Column(
                             modifier = Modifier
                                 .fillMaxHeight()
+                                .verticalScroll(rememberScrollState())
                                 .windowInsetsPadding(WindowInsets.systemBars.only(WindowInsetsSides.Vertical))
                                 .padding(horizontal = 12.dp, vertical = 12.dp)
                         ) {
@@ -346,7 +457,7 @@ fun ArenaStudioRoot(
                                         .testTag("nav_${dest.route}")
                                 )
                             }
-                            Spacer(modifier = Modifier.weight(1f))
+                            Spacer(modifier = Modifier.height(16.dp))
                             StatusPill(
                                 label = if (isOnline) "Online • SQLite local" else "Offline • Local mode active",
                                 color = if (isOnline) ArenaSuccess else ArenaWarning,
@@ -373,7 +484,10 @@ fun ArenaStudioRoot(
                     onImportDoc = launchDocumentPicker,
                     onExportBackup = launchExportBackup,
                     onImportBackup = launchImportBackup,
-                    onVoiceInput = launchVoiceInput
+                    onExportChat = launchExportChat,
+                    onExportDocumentMarkdown = launchExportDocMarkdown,
+                    onVoiceInput = launchVoiceInput,
+                    onVoiceFallbackDialog = launchVoiceFallbackDialog
                 )
             }
         }
@@ -397,12 +511,42 @@ private fun ArenaScaffoldContent(
     onImportDoc: (String?) -> Unit,
     onExportBackup: (String?) -> Unit,
     onImportBackup: (String?) -> Unit,
-    onVoiceInput: ((String) -> Unit) -> Unit
+    onExportChat: (ChatExportBundle) -> Unit,
+    onExportDocumentMarkdown: (DocumentExportBundle) -> Unit,
+    onVoiceInput: (onPartial: (String) -> Unit, onFinal: (String) -> Unit) -> Unit,
+    onVoiceFallbackDialog: (onFinal: (String) -> Unit) -> Unit
 ) {
+    val isSpeaking by viewModel.isSpeaking.collectAsStateWithLifecycle()
+    val isTtsPaused by viewModel.isTtsPaused.collectAsStateWithLifecycle()
+    val speakingLabel by viewModel.speakingLabel.collectAsStateWithLifecycle()
+    val ttsProgress by viewModel.ttsProgress.collectAsStateWithLifecycle()
+    val ttsRate by viewModel.ttsRate.collectAsStateWithLifecycle()
+    val ttsSelectedVoice by viewModel.ttsSelectedVoiceName.collectAsStateWithLifecycle()
+    val ttsVoices by viewModel.ttsAvailableVoices.collectAsStateWithLifecycle()
+    var showTtsDialog by remember { mutableStateOf(false) }
+
     Scaffold(
         containerColor = ArenaBackground,
         snackbarHost = { SnackbarHost(snackbarHostState) },
         contentWindowInsets = WindowInsets.safeDrawing,
+        bottomBar = {
+            AnimatedVisibility(visible = isSpeaking || isTtsPaused) {
+                TtsPlaybackBar(
+                    label = speakingLabel,
+                    isPaused = isTtsPaused,
+                    progress = ttsProgress,
+                    rate = ttsRate,
+                    voiceName = ttsSelectedVoice,
+                    onTogglePlayPause = viewModel::togglePlayPauseSpeaking,
+                    onRewind = viewModel::rewindSpeaking,
+                    onForward = viewModel::forwardSpeaking,
+                    onStop = viewModel::stopSpeaking,
+                    onCycleRate = viewModel::cycleSpeechRate,
+                    onOpenSettings = { showTtsDialog = true },
+                    modifier = Modifier.navigationBarsPadding()
+                )
+            }
+        },
         topBar = {
             Column {
                 TopAppBar(
@@ -467,7 +611,10 @@ private fun ArenaScaffoldContent(
             ArenaDestination.CHAT -> ChatScreen(
                 viewModel = viewModel,
                 onVoiceInputRequest = onVoiceInput,
+                onVoiceFallbackDialog = onVoiceFallbackDialog,
                 onImportDocumentRequest = { onImportDoc(null) },
+                onExportChatRequest = onExportChat,
+                onOpenTtsSettings = { showTtsDialog = true },
                 modifier = contentMod
             )
             ArenaDestination.RESEARCH -> ResearchScreen(viewModel = viewModel, modifier = contentMod)
@@ -484,13 +631,20 @@ private fun ArenaScaffoldContent(
             ArenaDestination.LIBRARY -> LibraryScreen(
                 viewModel = viewModel,
                 onImportDocumentRequest = { onImportDoc(null) },
+                onExportDocumentMarkdown = onExportDocumentMarkdown,
+                syncViewModel = syncViewModel,
                 modifier = contentMod
             )
             ArenaDestination.AGENTS -> AgentsScreen(viewModel = viewModel, modifier = contentMod)
+            ArenaDestination.TASK_RUNNER -> AgentTaskRunnerScreen(viewModel = viewModel, modifier = contentMod)
+            ArenaDestination.ROUTING -> ProviderRoutingScreen(viewModel = viewModel, modifier = contentMod)
+            ArenaDestination.ARENA_WEB -> ArenaWebHubScreen(viewModel = viewModel, modifier = contentMod)
+            ArenaDestination.USAGE -> UsageCostDashboardScreen(viewModel = viewModel, modifier = contentMod)
             ArenaDestination.SETTINGS -> SettingsScreen(
                 viewModel = viewModel,
                 onExportBackupRequest = onExportBackup,
                 onImportBackupRequest = onImportBackup,
+                onOpenTtsSettings = { showTtsDialog = true },
                 modifier = contentMod,
                 syncViewModel = syncViewModel,
                 signedInDisplayName = signedInDisplayName,
@@ -498,5 +652,18 @@ private fun ArenaScaffoldContent(
                 onSignOutClick = onSignOutClick
             )
         }
+    }
+
+    if (showTtsDialog) {
+        TtsVoiceAndSpeedDialog(
+            currentRate = ttsRate,
+            selectedVoiceName = ttsSelectedVoice,
+            availableVoices = ttsVoices,
+            onRateChange = viewModel::setSpeechRate,
+            onSelectVoice = viewModel::selectTtsVoice,
+            onPreview = viewModel::previewTtsVoice,
+            onRefreshVoices = viewModel::refreshTtsVoices,
+            onDismiss = { showTtsDialog = false }
+        )
     }
 }

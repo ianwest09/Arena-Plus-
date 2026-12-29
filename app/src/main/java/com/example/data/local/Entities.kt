@@ -2,6 +2,7 @@ package com.example.data.local
 
 import androidx.room.Entity
 import androidx.room.ForeignKey
+import androidx.room.Fts4
 import androidx.room.Index
 import androidx.room.PrimaryKey
 
@@ -54,6 +55,8 @@ data class ConversationEntity(
     val providerId: String? = null,
     val modelId: String? = null,
     val tagsCsv: String = "",
+    val categoryLabel: String = "",
+    val colorLabelHex: String = "",
     val isPinned: Boolean = false,
     val isArchived: Boolean = false,
     val isPrivate: Boolean = false,
@@ -140,6 +143,28 @@ data class DocumentEntity(
     val memorySaved: Boolean = false,
     val createdAt: Long = System.currentTimeMillis(),
     val lastAccessedAt: Long = System.currentTimeMillis()
+)
+
+@Fts4
+@Entity(tableName = "documents_fts")
+data class DocumentFtsEntity(
+    val documentId: String,
+    val title: String,
+    val fileExtension: String,
+    val extractedText: String,
+    val summary: String,
+    val detectedDatesCsv: String,
+    val extractedTablesText: String
+)
+
+fun DocumentEntity.toFtsEntity(): DocumentFtsEntity = DocumentFtsEntity(
+    documentId = id,
+    title = title,
+    fileExtension = fileExtension,
+    extractedText = extractedText,
+    summary = summary,
+    detectedDatesCsv = detectedDatesCsv,
+    extractedTablesText = extractedTablesText
 )
 
 @Entity(
