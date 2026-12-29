@@ -35,6 +35,7 @@ fun LibraryScreen(
     viewModel: ArenaViewModel,
     onImportDocumentRequest: () -> Unit,
     onExportDocumentMarkdown: (com.example.domain.DocumentExportBundle) -> Unit,
+    onExportComparisonMarkdown: (com.example.domain.DocumentComparisonReport) -> Unit = {},
     modifier: Modifier = Modifier,
     syncViewModel: com.example.firebase.FirestoreSyncViewModel? = null
 ) {
@@ -55,6 +56,7 @@ fun LibraryScreen(
     var selectedTab by remember { mutableIntStateOf(0) } // 0=Documents, 1=Prompt Library
     var viewingDocId by remember { mutableStateOf<String?>(null) }
     var showCreateTextDoc by remember { mutableStateOf(false) }
+    var showComparisonDialog by remember { mutableStateOf(false) }
     var showCloudVault by remember { mutableStateOf(false) }
     var showPromptEditor by remember { mutableStateOf(false) }
     var editingPrompt by remember { mutableStateOf<PromptTemplateEntity?>(null) }
@@ -140,6 +142,16 @@ fun LibraryScreen(
                                     Spacer(modifier = Modifier.width(6.dp))
                                     Text("Paste Note")
                                 }
+                            }
+                            Spacer(modifier = Modifier.height(6.dp))
+                            OutlinedButton(
+                                onClick = { showComparisonDialog = true },
+                                enabled = documents.size >= 2,
+                                modifier = Modifier.fillMaxWidth().testTag("library_compare_docs_btn")
+                            ) {
+                                Icon(Icons.Outlined.CompareArrows, contentDescription = null, modifier = Modifier.size(16.dp), tint = ArenaAccent)
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Multi-Document Comparative Analysis (${documents.size} docs)")
                             }
                             Spacer(modifier = Modifier.height(6.dp))
                             Row(
@@ -711,6 +723,30 @@ fun LibraryScreen(
             onRestored = { viewModel.refreshAfterVaultRestore() },
             onPostMessage = { viewModel.postMessage(it) },
             onDismiss = { showCloudVault = false }
+        )
+    }
+
+    if (showComparisonDialog) {
+        MultiDocumentComparisonDialog(
+            allDocuments = documents,
+            onAnalyzeInChat = { selectedDocs, prompt ->
+                selectedDocs.forEach { doc ->
+                    if (doc.id !in uiState.attachedDocIds) {
+                        viewModel.toggleAttachDoc(doc.id)
+                    }
+                }
+                viewModel.createNewConversation(
+                    title = "Compare: ${selectedDocs.take(2).joinToString(" vs ") { it.title.take(12) }}",
+                    initialPrompt = prompt
+                )
+                showComparisonDialog = false
+            },
+            onExportMarkdown = { report ->
+                onExportComparisonMarkdown(report)
+                showComparisonDialog = false
+            },
+            onNotify = { viewModel.postMessage(it) },
+            onDismiss = { showComparisonDialog = false }
         )
     }
 }

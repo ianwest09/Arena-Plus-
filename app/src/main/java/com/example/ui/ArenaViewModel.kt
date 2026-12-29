@@ -19,6 +19,8 @@ import com.example.domain.ChatTranscriptExporter
 import com.example.domain.ContextPackage
 import com.example.domain.DictationState
 import com.example.domain.DocumentChunk
+import com.example.domain.DocumentComparativeEngine
+import com.example.domain.DocumentComparisonReport
 import com.example.domain.DocumentExportBundle
 import com.example.domain.DocumentMarkdownExporter
 import com.example.domain.DocumentEmbeddingIndex
@@ -672,6 +674,89 @@ class ArenaViewModel(application: Application) : AndroidViewModel(application) {
             repo.addEdge("CONVERSATION", sourceConvo.id, sourceConvo.title, "CONVERSATION", newId, branched.title, "branched_to")
             openConversation(newId)
             postMessage("Branched conversation from message")
+        }
+    }
+
+    fun forkConversationWithEditedPrompt(originalMessage: MessageEntity, newPrompt: String) {
+        viewModelScope.launch {
+            val sourceConvo = repo.db.conversationDao().getById(originalMessage.conversationId) ?: return@launch
+            val existingMsgs = repo.db.messageDao().getForConversation(sourceConvo.id)
+                .filter { it.createdAt < originalMessage.createdAt }
+            val newConvoId = "conv_${UUID.randomUUID()}"
+            val forkedConvo = sourceConvo.copy(
+                id = newConvoId,
+                title = "${sourceConvo.title} (fork)",
+                parentConversationId = sourceConvo.id,
+                branchedFromMessageId = originalMessage.id,
+                createdAt = System.currentTimeMillis(),
+                updatedAt = System.currentTimeMillis()
+            )
+            repo.db.conversationDao().upsert(forkedConvo)
+            repo.db.messageDao().upsertAll(existingMsgs.map {
+                it.copy(id = "msg_${UUID.randomUUID()}", conversationId = newConvoId)
+            })
+            val newMsg = MessageEntity(
+                id = "msg_${UUID.randomUUID()}",
+                conversationId = newConvoId,
+                role = "user",
+                content = newPrompt.trim(),
+                status = if (isOnline.value) "SENT" else "QUEUED",
+                createdAt = System.currentTimeMillis()
+            )
+            repo.db.messageDao().upsert(newMsg)
+            repo.addEdge("CONVERSATION", sourceConvo.id, sourceConvo.title, "CONVERSATION", newConvoId, forkedConvo.title, "forked_to")
+            openConversation(newConvoId)
+            if (isOnline.value) {
+                executeCompletionForConversation(forkedConvo, newMsg, emptySet())
+                postMessage("Forked into new branch and generated response")
+            } else {
+                postMessage("Offline: forked conversation queued locally.")
+            }
+        }
+    }
+
+    fun forkConversationWithAlternateAssistant(
+        assistantMessage: MessageEntity,
+        alternateProviderId: String? = null,
+        alternateModelId: String? = null
+    ) {
+        viewModelScope.launch {
+            val sourceConvo = repo.db.conversationDao().getById(assistantMessage.conversationId) ?: return@launch
+            val existingMsgs = repo.db.messageDao().getForConversation(sourceConvo.id)
+            val precedingUserMsg = existingMsgs
+                .filter { it.role == "user" && it.createdAt <= assistantMessage.createdAt }
+                .maxByOrNull { it.createdAt } ?: return@launch
+
+            val priorMsgs = existingMsgs.filter { it.createdAt < precedingUserMsg.createdAt }
+            val newConvoId = "conv_${UUID.randomUUID()}"
+            val forkedConvo = sourceConvo.copy(
+                id = newConvoId,
+                title = "${sourceConvo.title} (alternate)",
+                parentConversationId = sourceConvo.id,
+                branchedFromMessageId = assistantMessage.id,
+                providerId = alternateProviderId ?: sourceConvo.providerId,
+                modelId = alternateModelId ?: sourceConvo.modelId,
+                createdAt = System.currentTimeMillis(),
+                updatedAt = System.currentTimeMillis()
+            )
+            repo.db.conversationDao().upsert(forkedConvo)
+            repo.db.messageDao().upsertAll(priorMsgs.map {
+                it.copy(id = "msg_${UUID.randomUUID()}", conversationId = newConvoId)
+            })
+            val clonedUserMsg = precedingUserMsg.copy(
+                id = "msg_${UUID.randomUUID()}",
+                conversationId = newConvoId,
+                createdAt = System.currentTimeMillis()
+            )
+            repo.db.messageDao().upsert(clonedUserMsg)
+            repo.addEdge("CONVERSATION", sourceConvo.id, sourceConvo.title, "CONVERSATION", newConvoId, forkedConvo.title, "forked_to")
+            openConversation(newConvoId)
+            if (isOnline.value) {
+                executeCompletionForConversation(forkedConvo, clonedUserMsg, emptySet())
+                postMessage("Forked alternate response in new branch")
+            } else {
+                postMessage("Offline: forked alternate response queued.")
+            }
         }
     }
 
@@ -2363,6 +2448,34 @@ class ArenaViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    suspend fun compareDocuments(docIds: List<String>): DocumentComparisonReport? = withContext(Dispatchers.IO) {
+        val allDocs = repo.db.documentDao().getAll()
+        val selected = allDocs.filter { it.id in docIds }
+        if (selected.isEmpty()) return@withContext null
+        DocumentComparativeEngine.compare(selected)
+    }
+
+    fun saveDocumentComparisonToUri(uri: Uri, report: DocumentComparisonReport) {
+        viewModelScope.launch {
+            val outcome = withContext(Dispatchers.IO) {
+                runCatching {
+                    val bytes = report.fullMarkdown.toByteArray(Charsets.UTF_8)
+                    val stream = getApplication<Application>().contentResolver.openOutputStream(uri)
+                        ?: error("Unable to open destination file.")
+                    stream.use { it.write(bytes) }
+                    bytes.size
+                }
+            }
+            outcome.onSuccess { byteCount ->
+                val sizeLabel = if (byteCount < 1024) "$byteCount B" else "${byteCount / 1024} KB"
+                repo.logActivity("DOCUMENT", "Exported comparative synthesis report", "${report.title} ($sizeLabel)")
+                postMessage("Saved comparative report ($sizeLabel)")
+            }.onFailure { err ->
+                postMessage("Export failed: ${err.message ?: "unable to save file"}")
+            }
+        }
+    }
+
     fun runIntegrityCheck() {
         viewModelScope.launch {
             val result = repo.runIntegrityCheck()
@@ -2384,6 +2497,7 @@ class ArenaViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch { container.preferences.setSpeechRate(clamped) }
     }
     fun setPreferOfflineSpeech(enabled: Boolean) { viewModelScope.launch { container.preferences.setPreferOfflineSpeech(enabled) } }
+    fun setColorTheme(theme: String) { viewModelScope.launch { container.preferences.setColorTheme(theme) } }
     fun setRoutingAutoFallbackGemini(enabled: Boolean) { viewModelScope.launch { container.preferences.setRoutingAutoFallbackGemini(enabled) } }
     fun setAgentTaskProviderId(providerId: String) { viewModelScope.launch { container.preferences.setAgentTaskProviderId(providerId) } }
 

@@ -5,6 +5,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Shapes
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 
 private val ArenaDarkColorScheme = darkColorScheme(
@@ -49,10 +50,30 @@ private val ArenaShapes = Shapes(
 
 @Composable
 fun ArenaStudioTheme(
+    colorTheme: String = "arena_dark",
     content: @Composable () -> Unit
 ) {
+    val customColorScheme = when (colorTheme) {
+        "emerald" -> ArenaDarkColorScheme.copy(
+            primary = Color(0xFF34D399),
+            primaryContainer = Color(0xFF064E3B),
+            onPrimary = Color(0xFF022C22)
+        )
+        "sunset" -> ArenaDarkColorScheme.copy(
+            primary = Color(0xFFF472B6),
+            primaryContainer = Color(0xFF581C87),
+            onPrimary = Color(0xFF3B0764)
+        )
+        "ocean" -> ArenaDarkColorScheme.copy(
+            primary = Color(0xFF38BDF8),
+            primaryContainer = Color(0xFF0369A1),
+            onPrimary = Color(0xFF0C4A6E)
+        )
+        else -> ArenaDarkColorScheme
+    }
+
     MaterialTheme(
-        colorScheme = ArenaDarkColorScheme,
+        colorScheme = customColorScheme,
         typography = ArenaTypography,
         shapes = ArenaShapes,
         content = content

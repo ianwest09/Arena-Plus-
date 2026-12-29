@@ -42,6 +42,7 @@ import com.example.firebase.configureAppCheck
 import com.example.firebase.signOut
 import com.example.domain.ChatExportBundle
 import com.example.domain.ChatExportFormat
+import com.example.domain.DocumentComparisonReport
 import com.example.domain.DocumentExportBundle
 import com.example.ui.ArenaViewModel
 import com.example.ui.components.StatusPill
@@ -64,7 +65,9 @@ class MainActivity : ComponentActivity() {
         configureAppCheck(this, intent)
         enableEdgeToEdge()
         setContent {
-            ArenaStudioTheme {
+            val arenaViewModel: ArenaViewModel = viewModel()
+            val prefs by arenaViewModel.preferences.collectAsStateWithLifecycle()
+            ArenaStudioTheme(colorTheme = prefs.colorTheme) {
                 ArenaAuthGate()
             }
         }
@@ -146,6 +149,7 @@ fun ArenaStudioRoot(
     var pendingImportPassphrase by remember { mutableStateOf<String?>(null) }
     var pendingChatExportBundle by remember { mutableStateOf<ChatExportBundle?>(null) }
     var pendingDocExportBundle by remember { mutableStateOf<DocumentExportBundle?>(null) }
+    var pendingComparisonReport by remember { mutableStateOf<DocumentComparisonReport?>(null) }
     var pendingVoicePartialCallback by remember { mutableStateOf<((String) -> Unit)?>(null) }
     var pendingVoiceFinalCallback by remember { mutableStateOf<((String) -> Unit)?>(null) }
 
@@ -195,6 +199,16 @@ fun ArenaStudioRoot(
             viewModel.saveDocumentExportToUri(uri, bundle)
         }
         pendingDocExportBundle = null
+    }
+
+    val exportComparisonMarkdownLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("text/markdown")
+    ) { uri ->
+        val report = pendingComparisonReport
+        if (uri != null && report != null) {
+            viewModel.saveDocumentComparisonToUri(uri, report)
+        }
+        pendingComparisonReport = null
     }
 
     val importBackupLauncher = rememberLauncherForActivityResult(
@@ -310,6 +324,12 @@ fun ArenaStudioRoot(
         exportDocMarkdownLauncher.launch(bundle.fileName)
     }
 
+    val launchExportComparisonMarkdown: (DocumentComparisonReport) -> Unit = { report ->
+        pendingComparisonReport = report
+        val stamp = SimpleDateFormat("yyyyMMdd_HHmm", Locale.US).format(Date())
+        exportComparisonMarkdownLauncher.launch("comparative_synthesis_$stamp.md")
+    }
+
     val launchVoiceInput: (onPartial: (String) -> Unit, onFinal: (String) -> Unit) -> Unit = { onPartial, onFinal ->
         pendingVoicePartialCallback = onPartial
         pendingVoiceFinalCallback = onFinal
@@ -384,6 +404,7 @@ fun ArenaStudioRoot(
                     onImportBackup = launchImportBackup,
                     onExportChat = launchExportChat,
                     onExportDocumentMarkdown = launchExportDocMarkdown,
+                    onExportComparisonMarkdown = launchExportComparisonMarkdown,
                     onVoiceInput = launchVoiceInput,
                     onVoiceFallbackDialog = launchVoiceFallbackDialog
                 )
@@ -486,6 +507,7 @@ fun ArenaStudioRoot(
                     onImportBackup = launchImportBackup,
                     onExportChat = launchExportChat,
                     onExportDocumentMarkdown = launchExportDocMarkdown,
+                    onExportComparisonMarkdown = launchExportComparisonMarkdown,
                     onVoiceInput = launchVoiceInput,
                     onVoiceFallbackDialog = launchVoiceFallbackDialog
                 )
@@ -513,6 +535,7 @@ private fun ArenaScaffoldContent(
     onImportBackup: (String?) -> Unit,
     onExportChat: (ChatExportBundle) -> Unit,
     onExportDocumentMarkdown: (DocumentExportBundle) -> Unit,
+    onExportComparisonMarkdown: (DocumentComparisonReport) -> Unit,
     onVoiceInput: (onPartial: (String) -> Unit, onFinal: (String) -> Unit) -> Unit,
     onVoiceFallbackDialog: (onFinal: (String) -> Unit) -> Unit
 ) {
@@ -632,6 +655,7 @@ private fun ArenaScaffoldContent(
                 viewModel = viewModel,
                 onImportDocumentRequest = { onImportDoc(null) },
                 onExportDocumentMarkdown = onExportDocumentMarkdown,
+                onExportComparisonMarkdown = onExportComparisonMarkdown,
                 syncViewModel = syncViewModel,
                 modifier = contentMod
             )

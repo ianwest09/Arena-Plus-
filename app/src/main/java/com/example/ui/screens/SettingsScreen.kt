@@ -296,6 +296,30 @@ fun SettingsScreen(
             SectionHeader(title = "Memory, Privacy & Voice")
             Spacer(modifier = Modifier.height(6.dp))
             ArenaCard {
+                Text("App Color Theme", style = MaterialTheme.typography.labelMedium, color = ArenaTextPrimary)
+                Spacer(modifier = Modifier.height(6.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    val themes = listOf(
+                        "arena_dark" to "Arena Dark",
+                        "emerald" to "Emerald Mint",
+                        "sunset" to "Sunset Purple",
+                        "ocean" to "Ocean Blue"
+                    )
+                    themes.forEach { (key, label) ->
+                        FilterChip(
+                            selected = prefs.colorTheme == key,
+                            onClick = { viewModel.setColorTheme(key) },
+                            label = { Text(label) },
+                            modifier = Modifier.testTag("settings_theme_$key")
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.height(10.dp))
+                HorizontalDivider(color = ArenaBorder.copy(alpha = 0.5f))
+                Spacer(modifier = Modifier.height(6.dp))
                 SettingToggleRow("Extract memory candidates", "Suggests preferences/decisions for review", prefs.autoExtractMemoryCandidates, viewModel::setAutoExtractMemory)
                 HorizontalDivider(color = ArenaBorder.copy(alpha = 0.5f))
                 SettingToggleRow("Include global memories", "Inject personal/professional memories in chats", prefs.includeGlobalMemoriesInContext, viewModel::setIncludeGlobalMemories)

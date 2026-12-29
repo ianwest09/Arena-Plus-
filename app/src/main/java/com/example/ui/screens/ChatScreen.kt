@@ -11,6 +11,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.CallSplit
 import androidx.compose.material.icons.automirrored.outlined.VolumeUp
 import androidx.compose.material.icons.automirrored.rounded.Send
@@ -123,6 +124,7 @@ fun ChatScreen(
     var showChatMenu by remember { mutableStateOf(false) }
     var labelingConversation by remember { mutableStateOf<ConversationEntity?>(null) }
     var editingMessage by remember { mutableStateOf<MessageEntity?>(null) }
+    var showLiveVoiceDialog by remember { mutableStateOf(false) }
     var inspectOverrideJson by remember { mutableStateOf<String?>(null) }
 
     val feedEntries = remember(messages, uiState.inChatSearchQuery) {
@@ -233,9 +235,36 @@ fun ChatScreen(
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
+                                    val parentConvo = remember(conversations, currentConvo?.parentConversationId) {
+                                        conversations.firstOrNull { it.id == currentConvo?.parentConversationId }
+                                    }
+                                    if (parentConvo != null) {
+                                        Surface(
+                                            shape = RoundedCornerShape(6.dp),
+                                            color = ArenaAccentContainer.copy(alpha = 0.5f),
+                                            border = BorderStroke(1.dp, ArenaAccent.copy(alpha = 0.35f)),
+                                            onClick = { viewModel.openConversation(parentConvo.id) },
+                                            modifier = Modifier.padding(top = 2.dp).testTag("chat_parent_branch_chip")
+                                        ) {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                            ) {
+                                                Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = null, modifier = Modifier.size(11.dp), tint = ArenaAccent)
+                                                Text("Branch of: ${parentConvo.title.take(18)}", style = MaterialTheme.typography.labelSmall, color = ArenaAccent)
+                                            }
+                                        }
+                                    }
                                 }
                             }
                             Row(verticalAlignment = Alignment.CenterVertically) {
+                                IconButton(
+                                    onClick = { showLiveVoiceDialog = true },
+                                    modifier = Modifier.testTag("chat_live_voice_mode_btn")
+                                ) {
+                                    Icon(Icons.Rounded.GraphicEq, contentDescription = "Live Voice Mode", tint = ArenaAccent)
+                                }
                                 if (isSpeaking) {
                                     IconButton(onClick = viewModel::stopSpeaking) {
                                         Icon(Icons.Rounded.StopCircle, contentDescription = "Stop reading", tint = ArenaWarning)
@@ -563,6 +592,7 @@ fun ChatScreen(
                                             onShare = { viewModel.shareText(msg.content, currentConvo?.title ?: "Arena Studio") },
                                             onEdit = { editingMessage = msg },
                                             onBranch = { viewModel.branchConversation(msg) },
+                                            onForkAlternate = { viewModel.forkConversationWithAlternateAssistant(msg) },
                                             onInspectContext = {
                                                 inspectOverrideJson = msg.contextSnapshotJson
                                                 showInspectorDialog = true
@@ -1124,23 +1154,96 @@ fun ChatScreen(
 
     editingMessage?.let { target ->
         var edited by remember(target.id) { mutableStateOf(target.content) }
+        var forkMode by remember(target.id) { mutableStateOf(true) }
         AlertDialog(
             onDismissRequest = { editingMessage = null },
             containerColor = ArenaPrimarySurface,
-            title = { Text("Edit prompt & re-run", color = ArenaTextPrimary) },
+            title = { Text(if (forkMode) "Fork prompt into new branch" else "Edit prompt & overwrite", color = ArenaTextPrimary) },
             text = {
-                OutlinedTextField(value = edited, onValueChange = { edited = it }, minLines = 3, maxLines = 8, modifier = Modifier.fillMaxWidth())
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        if (forkMode) "Creates a new branched conversation preserving the original thread intact."
+                        else "Replaces this message and truncates all subsequent messages in this thread.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (forkMode) ArenaAccent else ArenaWarning
+                    )
+                    OutlinedTextField(
+                        value = edited,
+                        onValueChange = { edited = it },
+                        minLines = 3,
+                        maxLines = 8,
+                        modifier = Modifier.fillMaxWidth().testTag("edit_message_input")
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("Branching Action:", style = MaterialTheme.typography.labelMedium, color = ArenaTextSecondary)
+                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            FilterChip(
+                                selected = forkMode,
+                                onClick = { forkMode = true },
+                                label = { Text("Fork Branch") },
+                                modifier = Modifier.testTag("edit_prompt_mode_fork")
+                            )
+                            FilterChip(
+                                selected = !forkMode,
+                                onClick = { forkMode = false },
+                                label = { Text("Overwrite") },
+                                modifier = Modifier.testTag("edit_prompt_mode_overwrite")
+                            )
+                        }
+                    }
+                }
             },
             confirmButton = {
                 Button(
                     onClick = {
-                        viewModel.editAndResendPrompt(target, edited)
+                        if (forkMode) {
+                            viewModel.forkConversationWithEditedPrompt(target, edited)
+                        } else {
+                            viewModel.editAndResendPrompt(target, edited)
+                        }
                         editingMessage = null
                     },
-                    colors = ButtonDefaults.buttonColors(containerColor = ArenaAccent, contentColor = ArenaOnAccent)
-                ) { Text("Update & send") }
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (forkMode) ArenaAccent else ArenaWarning,
+                        contentColor = ArenaOnAccent
+                    ),
+                    modifier = Modifier.testTag("edit_message_confirm_btn")
+                ) { Text(if (forkMode) "Fork & Send" else "Update & Send") }
             },
             dismissButton = { TextButton(onClick = { editingMessage = null }) { Text("Cancel") } }
+        )
+    }
+
+    if (showLiveVoiceDialog) {
+        val ttsProgressVal by viewModel.ttsProgress.collectAsStateWithLifecycle()
+        val ttsRateVal by viewModel.ttsRate.collectAsStateWithLifecycle()
+        LiveVoiceChatDialog(
+            dictationState = dictationState,
+            isSpeaking = isSpeaking,
+            isGenerating = uiState.isGenerating,
+            ttsProgress = ttsProgressVal,
+            ttsRate = ttsRateVal,
+            latestAssistantMessage = messages.lastOrNull { it.role == "assistant" && it.isActive },
+            activeModelLabel = activeProvider?.let { "${it.name} (${it.modelId})" } ?: "Arena Model",
+            onStartListening = {
+                onVoiceInputRequest({ /* partial */ }, { spoken ->
+                    if (spoken.isNotBlank()) {
+                        viewModel.sendUserMessage(spoken)
+                    }
+                })
+            },
+            onStopListening = { viewModel.cancelVoiceDictation() },
+            onStopSpeaking = { viewModel.stopSpeaking() },
+            onCycleRate = { viewModel.cycleSpeechRate() },
+            onDismiss = {
+                showLiveVoiceDialog = false
+                viewModel.cancelVoiceDictation()
+                viewModel.stopSpeaking()
+            }
         )
     }
 
@@ -1184,6 +1287,7 @@ private fun ChatMessageItem(
     onShare: () -> Unit,
     onEdit: () -> Unit,
     onBranch: () -> Unit,
+    onForkAlternate: () -> Unit = {},
     onInspectContext: () -> Unit,
     onSendQueued: () -> Unit,
     onNotify: (String) -> Unit
@@ -1295,6 +1399,9 @@ private fun ChatMessageItem(
                         }
                         IconButton(onClick = onBranch) {
                             Icon(Icons.AutoMirrored.Outlined.CallSplit, contentDescription = "Branch conversation", tint = ArenaTextSecondary, modifier = Modifier.size(16.dp))
+                        }
+                        IconButton(onClick = onForkAlternate) {
+                            Icon(Icons.Outlined.AltRoute, contentDescription = "Fork alternate response", tint = ArenaAccent, modifier = Modifier.size(16.dp))
                         }
                         if (message.contextSnapshotJson.isNotBlank()) {
                             IconButton(onClick = onInspectContext) {

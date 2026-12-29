@@ -33,7 +33,8 @@ data class StudioPreferences(
     val globalInstructionsEnabled: Boolean = true,
     val activePersonaPresetId: String = "default",
     val globalSystemInstructions: String = "",
-    val customPersonaPresetsJson: String = ""
+    val customPersonaPresetsJson: String = "",
+    val colorTheme: String = "arena_dark"
 )
 
 class UserPreferencesRepository(private val context: Context) {
@@ -59,6 +60,7 @@ class UserPreferencesRepository(private val context: Context) {
         val ACTIVE_PERSONA_PRESET_ID = androidx.datastore.preferences.core.stringPreferencesKey("active_persona_preset_id")
         val GLOBAL_SYSTEM_INSTRUCTIONS = androidx.datastore.preferences.core.stringPreferencesKey("global_system_instructions")
         val CUSTOM_PERSONA_PRESETS_JSON = androidx.datastore.preferences.core.stringPreferencesKey("custom_persona_presets_json")
+        val COLOR_THEME = androidx.datastore.preferences.core.stringPreferencesKey("color_theme")
     }
 
     val preferences: Flow<StudioPreferences> = context.arenaDataStore.data.map { prefs ->
@@ -82,7 +84,8 @@ class UserPreferencesRepository(private val context: Context) {
             globalInstructionsEnabled = prefs[Keys.GLOBAL_INSTRUCTIONS_ENABLED] ?: true,
             activePersonaPresetId = prefs[Keys.ACTIVE_PERSONA_PRESET_ID] ?: "default",
             globalSystemInstructions = prefs[Keys.GLOBAL_SYSTEM_INSTRUCTIONS] ?: "",
-            customPersonaPresetsJson = prefs[Keys.CUSTOM_PERSONA_PRESETS_JSON] ?: ""
+            customPersonaPresetsJson = prefs[Keys.CUSTOM_PERSONA_PRESETS_JSON] ?: "",
+            colorTheme = prefs[Keys.COLOR_THEME] ?: "arena_dark"
         )
     }
 
@@ -167,5 +170,9 @@ class UserPreferencesRepository(private val context: Context) {
 
     suspend fun setCustomPersonaPresetsJson(json: String) {
         context.arenaDataStore.edit { it[Keys.CUSTOM_PERSONA_PRESETS_JSON] = json }
+    }
+
+    suspend fun setColorTheme(theme: String) {
+        context.arenaDataStore.edit { it[Keys.COLOR_THEME] = theme }
     }
 }
